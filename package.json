@@ -1,0 +1,43 @@
+{
+  "name": "timline",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "dev:desktop": "NODE_OPTIONS=--max-old-space-size=512 WEBKIT_DISABLE_DMABUF_RENDERER=1 npm run tauri dev",
+    "dev:web": "NODE_OPTIONS=--max-old-space-size=512 VITE_WEB_DEMO=true npm run dev",
+    "build": "tsc --noEmit && vite build",
+    "test": "vitest run",
+    "check:fast": "NODE_OPTIONS=--max-old-space-size=512 npx tsc --noEmit && NODE_OPTIONS=--max-old-space-size=512 npx vitest run",
+    "check:all": "npm run check:fast && cargo check --manifest-path src-tauri/Cargo.toml -j 2 && NODE_OPTIONS=--max-old-space-size=512 npm run build && VITE_BASE=/ VITE_WEB_DEMO=true NODE_OPTIONS=--max-old-space-size=512 npm run build && npm run mcp:build",
+    "mcp:build": "NODE_OPTIONS=--max-old-space-size=512 node scripts/build-mcp.mjs",
+    "mcp:start": "node mcp/dist/server.mjs",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.12.5",
+    "@tauri-apps/plugin-dialog": "^2.8.4",
+    "@tauri-apps/plugin-fs": "^2.7.1",
+    "@tauri-apps/plugin-http": "^2.9.0",
+    "@tauri-apps/plugin-opener": "^2.7.3",
+    "lucide-react": "^1.79.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "zundo": "^2.3.0",
+    "zustand": "^5.1.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@tauri-apps/cli": "^2.12.6",
+    "@types/node": "^26.6.10",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "jsdom": "^31.0.1",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.8",
+    "vitest": "^5.1.1"
+  }
+}
