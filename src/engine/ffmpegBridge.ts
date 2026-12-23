@@ -13,6 +13,7 @@ import {
   type ClipEffects,
   type ClipMaskSettings,
 } from '../core/effects';
+import { buildFfmpegKeyframeExpr, normalizeClipKeyframes } from '../core/keyframes';
 import type { MediaAsset, SequenceSettings, TimlineDocument, TimelineClip } from '../core/types';
 import { isTauri } from '../platform/io';
 import { getProjectDurationSec, getVisualRenderTracks } from './timelineMath';
@@ -504,31 +505,44 @@ export function buildFfmpegRenderPlan(
     const end = start + displayDuration;
     const eof = tailSec > 0 ? 'repeat' : 'pass';
     const enable = `between(t,${fmtNum(start)},${fmtNum(end)})`;
-    const opacity = Math.max(0, Math.min(1, clip.transform.opacity));
+    const kfs = clip.keyframes?.length ? normalizeClipKeyframes(clip.keyframes, clip.durationSec) : [];
+    const hasKfs = kfs.length > 0;
+    const opacity = hasKfs ? 1 : Math.max(0, Math.min(1, clip.transform.opacity));
     const id = `v_${stageIdx++}`;
     const source = `${id}_source`;
     const motion = buildVideoMotion(clip, start, width, height);
+    const baseScale = hasKfs && clip.kind === 'title' ? 1 : Math.max(0.05, clip.transform.scale);
+    if (hasKfs) {
+      const kfOpacity = buildFfmpegKeyframeExpr(kfs, 'opacity');
+      if (kfOpacity !== '1') motion.alpha.push(kfOpacity);
+      const kfRot = buildFfmpegKeyframeExpr(kfs, 'rotationDeg');
+      if (kfRot !== '0') motion.rotation.unshift(kfRot);
+      const kfScale = buildFfmpegKeyframeExpr(kfs, 'scale');
+      if (kfScale !== fmtNum(baseScale)) {
+        motion.scale.unshift(baseScale === 1 ? `(${kfScale})` : `((${kfScale})/${fmtNum(baseScale)})`);
+      }
+    }
     const effect = normalizeClipEffects(clip.effects);
     const blendMode = FFMPEG_BLEND_MODES[effect.blendMode];
     const mask = clip.mask?.enabled === true ? normalizeClipMask(clip.mask) : null;
     const maskAlpha = mask ? buildClipMaskAlpha(mask, seq) : null;
     const needsCanvas = mask || blendMode || motion.wipe || motion.blur.length
       || effect.motionEffect === 'glow' || effect.motionEffect === 'rgbShift' || effect.motionEffect === 'glitch';
-    const animated = motion.x.length || motion.y.length || motion.scale.length
+    const animated = hasKfs || motion.x.length || motion.y.length || motion.scale.length
       || motion.rotation.length || motion.alpha.length || motion.blur.length || motion.wipe;
     const fxChain = buildFfmpegEffectFilters(clip.effects);
     const fadeChain = buildFadeChain(clip, 'video');
     const { x, y, scale, rotationDeg } = clip.transform;
 
-    if (clip.kind === 'title' && !needsCanvas && !animated && !fxChain && !fadeChain && effect.vignette <= 0.5
+    if (clip.kind === 'title' && !hasKfs && !needsCanvas && !animated && !fxChain && !fadeChain && effect.vignette <= 0.5
       && opacity >= 0.999 && Math.abs(rotationDeg) <= 0.01 && !clip.flipX && !clip.flipY) {
       filterParts.push(`${currentVideoLabel}${buildDrawtext(clip, height, scale, x, y)}:enable='${enable}'[${id}]`);
       currentVideoLabel = `[${id}]`;
       continue;
     }
 
-    const scaledW = Math.max(2, Math.round(width * scale));
-    const scaledH = Math.max(2, Math.round(height * scale));
+    const scaledW = Math.max(2, Math.round(width * baseScale));
+    const scaledH = Math.max(2, Math.round(height * baseScale));
     const canvas = `s=${width}x${height}:r=${fmtNum(fps)}:d=${fmtNum(displayDuration)}`;
     let sourceChain: string;
     let ckChain = '';
@@ -537,7 +551,7 @@ export function buildFfmpegRenderPlan(
       sourceChain = `color=c=${normalizeFfmpegColor(clip.color, '0x1e293b')}:${canvas}`;
       if (scaledW !== width || scaledH !== height) sourceChain += `,scale=${scaledW}:${scaledH}`;
     } else if (clip.kind === 'title') {
-      sourceChain = `color=c=black@0:${canvas},format=rgba,${buildDrawtext(clip, height, scale)}`;
+      sourceChain = `color=c=black@0:${canvas},format=rgba,${buildDrawtext(clip, height, baseScale)}`;
     } else {
       const asset = clip.assetId ? assetsById.get(clip.assetId) : undefined;
       if (!asset) continue;
@@ -575,10 +589,11 @@ export function buildFfmpegRenderPlan(
 
     const flip = `${clip.flipX ? ',hflip' : ''}${clip.flipY ? ',vflip' : ''}`;
     const angle = fmtNum((rotationDeg * Math.PI) / 180);
+    const rotSum = hasKfs ? motion.rotation.join('+') : [fmtNum(rotationDeg), ...motion.rotation].join('+');
     const dynamicRotation = motion.rotation.length
-      ? `,rotate='(${[fmtNum(rotationDeg), ...motion.rotation].join('+')})*PI/180':c=none:ow='ceil(hypot(iw,ih))':oh='ceil(hypot(iw,ih))'`
+      ? `,rotate='(${rotSum})*PI/180':c=none:ow='ceil(hypot(iw,ih))':oh='ceil(hypot(iw,ih))'`
       : '';
-    const staticRotation = Math.abs(rotationDeg) > 0.01
+    const staticRotation = !hasKfs && Math.abs(rotationDeg) > 0.01
       ? `,rotate=${angle}:c=none:ow='ceil(rotw(${angle}))':oh='ceil(roth(${angle}))'`
       : '';
     const zoom = motion.scale.length
@@ -592,10 +607,14 @@ export function buildFfmpegRenderPlan(
     const rotAndScale = motion.rotation.length > 0 && motion.scale.length > 0;
     let chain: string;
     if (rotAndScale) {
-      // Scale onto a fixed-size transparent canvas before rotate to avoid FFmpeg's rotate -> scale=eval=frame ghosting.
-      const diag = Math.ceil(Math.hypot(scaledW, scaledH) * 1.15);
+      // Scale onto a fixed-size transparent canvas sized for the max effective scale before rotate to avoid FFmpeg's rotate -> scale=eval=frame ghosting and clipping.
+      const maxKfScale = hasKfs ? Math.max(...kfs.map((k) => k.scale)) : baseScale;
+      const maxEffScale = Math.max(baseScale, maxKfScale);
+      const maxW = Math.max(2, Math.round(width * maxEffScale));
+      const maxH = Math.max(2, Math.round(height * maxEffScale));
+      const diag = Math.ceil(Math.hypot(maxW, maxH) * 1.25);
       const evenDiag = diag % 2 === 0 ? diag : diag + 1;
-      const rotExpr = `(${[fmtNum(rotationDeg), ...motion.rotation].join('+')})*PI/180`;
+      const rotExpr = `(${rotSum})*PI/180`;
       filterParts.push(
         `${graded}${ckChain}${sourceOpacity}${zoom}[${id}_scaled]`,
         `color=c=black@0:s=${evenDiag}x${evenDiag}:r=${fmtNum(fps)}:d=${fmtNum(displayDuration)},format=rgba[${id}_rotbg]`
@@ -604,11 +623,13 @@ export function buildFfmpegRenderPlan(
     } else {
       chain = `${graded}${ckChain}${sourceOpacity}${dynamicRotation || staticRotation}${zoom},setsar=1`;
     }
-    const position = (center: string, offset: number, movement: string[]) => {
+    const kfOffsetX = hasKfs ? buildFfmpegKeyframeExpr(kfs, 'x') : fmtNum(x);
+    const kfOffsetY = hasKfs ? buildFfmpegKeyframeExpr(kfs, 'y') : fmtNum(y);
+    const position = (center: string, offsetExpr: string, movement: string[]) => {
       const time = needsCanvas ? 't' : `(t-${fmtNum(start)})`;
-      return [center, fmtNum(offset), ...movement].join('+').replace(/\bt\b/g, time);
+      return [center, offsetExpr, ...movement].join('+').replace(/\bt\b/g, time);
     };
-    const xy = `x='${position('(W-w)/2', x, motion.x)}':y='${position('(H-h)/2', y, motion.y)}'`;
+    const xy = `x='${position('(W-w)/2', kfOffsetX, motion.x)}':y='${position('(H-h)/2', kfOffsetY, motion.y)}'`;
 
     if (needsCanvas) {
       const placed = `${id}_placed`;

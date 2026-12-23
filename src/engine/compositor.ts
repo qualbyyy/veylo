@@ -13,6 +13,7 @@ import {
   normalizeTitleStyle,
   type ClipMaskSettings,
 } from '../core/effects';
+import { evaluateClipKeyframes } from '../core/keyframes';
 import type { PreviewQuality } from '../core/settings';
 import { hexToRgb } from '../core/themes';
 import type { TimlineDocument } from '../core/types';
@@ -446,8 +447,10 @@ export class CanvasCompositor implements FrameRenderer {
     isSelected: boolean
   ): void {
     const { clip } = layer;
-    const tr = clip.transform;
     const clipLocalSec = Math.max(0, timelineSec - clip.startSec);
+    const tr = clip.keyframes?.length
+      ? evaluateClipKeyframes(clip.keyframes, clipLocalSec, clip.transform)
+      : clip.transform;
     const envAlpha = computeEnvelopeAlpha(
       clipLocalSec,
       clip.durationSec,

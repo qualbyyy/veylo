@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Copy,
+  Diamond,
   Download,
   FlipHorizontal2,
   FlipVertical2,
@@ -8,19 +9,31 @@ import {
   RotateCcw,
   RotateCw,
   Square as StopIcon,
+  Trash2,
 } from 'lucide-react';
 import {
   applyEffectPreset,
   applyTransitionToAllCuts,
+  clearClipKeyframes,
   copyClipStyle,
+  deleteClipKeyframe,
   hasCopiedClipStyle,
   pasteClipStyle,
   renameDocument,
   resetClipEffects,
+  setClipKeyframe,
   updateClip,
+  updateClipKeyframeEasing,
   updateExportSettings,
   updateSequenceSettings,
 } from '../../core/commands';
+import {
+  KEYFRAME_EASING_OPTIONS,
+  evaluateClipKeyframes,
+  findKeyframeAtTime,
+  type KeyframeEasing,
+} from '../../core/keyframes';
+import { playbackEngine } from '../../engine/playbackEngine';
 import {
   ANIM_IN_OPTIONS,
   ANIM_LOOP_OPTIONS,
@@ -231,6 +244,91 @@ const CLIP_KIND_LABELS: Record<ClipKind, string> = {
 };
 
 type InspectorTab = 'clip' | 'project' | 'export';
+
+function ClipKeyframesSection({ clip }: { clip: TimelineClip }) {
+  const [playheadSec, setPlayheadSec] = useState(() => playbackEngine.getTimeSec());
+  useEffect(() => playbackEngine.subscribeTime((t) => setPlayheadSec(t)), []);
+
+  const keyframes = clip.keyframes ?? [];
+  const rawLocal = playheadSec - clip.startSec;
+  const localSec = Math.max(0, Math.min(clip.durationSec, rawLocal));
+  const atKey = findKeyframeAtTime(keyframes, localSec);
+
+  return (
+    <CollapsibleSection title="Ключевые кадры" defaultOpen={false}>
+      <div className="space-y-2">
+        <p className="text-[11px] leading-snug text-paper-muted">
+          Поставьте плейхед, настройте позицию, масштаб, поворот или прозрачность и сохраните ключ.
+        </p>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              const currentTr = evaluateClipKeyframes(clip.keyframes, localSec, clip.transform);
+              setClipKeyframe(clip.id, localSec, atKey?.easing ?? 'easeInOut', currentTr);
+            }}
+            className="ui-press ui-focus-ring flex h-8 flex-1 items-center justify-center gap-1.5 rounded-full bg-ui-accent text-[11px] font-medium text-ui-accent-ink hover:opacity-90"
+          >
+            <Diamond className="h-3.5 w-3.5" />
+            <span>{atKey ? 'Обновить ключ' : 'Добавить ключ'}</span>
+          </button>
+          {keyframes.length > 0 && (
+            <button
+              type="button"
+              aria-label="Удалить все ключи"
+              onClick={() => clearClipKeyframes(clip.id)}
+              className="ui-press ui-focus-ring flex h-8 items-center justify-center rounded-full bg-ui-control px-3 text-[11px] font-medium text-paper-muted hover:bg-paper-hover hover:text-paper-ink"
+            >
+              Сброс
+            </button>
+          )}
+        </div>
+        {keyframes.length > 0 && (
+          <div className="space-y-1.5 pt-0.5">
+            {keyframes.map((kf) => {
+              const isCurrent = Math.abs(kf.timeSec - localSec) <= 0.03;
+              return (
+                <div
+                  key={kf.id}
+                  className={`flex items-center gap-1.5 rounded-xl px-2 py-1.5 ${
+                    isCurrent ? 'bg-ui-accent-soft' : 'bg-ui-control'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => playbackEngine.seek(clip.startSec + kf.timeSec)}
+                    className="ui-focus-ring flex min-w-[50px] items-center gap-1 text-left text-[11px] font-medium tabular-nums text-paper-ink hover:text-ui-accent"
+                  >
+                    <Diamond className="h-3 w-3 shrink-0 text-ui-accent" />
+                    <span>{kf.timeSec.toFixed(2)}с</span>
+                  </button>
+                  <div className="min-w-0 flex-1">
+                    <Select
+                      ariaLabel="Плавность перехода"
+                      value={kf.easing}
+                      options={[...KEYFRAME_EASING_OPTIONS]}
+                      onChange={(easing) =>
+                        updateClipKeyframeEasing(clip.id, kf.id, easing as KeyframeEasing)
+                      }
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Удалить ключ"
+                    onClick={() => deleteClipKeyframe(clip.id, kf.id)}
+                    className="ui-press ui-focus-ring flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-paper-muted hover:bg-paper-hover hover:text-paper-ink"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </CollapsibleSection>
+  );
+}
 
 function ClipMaskSection({ clip }: { clip: TimelineClip }) {
   const mask = normalizeClipMask(clip.mask);
@@ -836,6 +934,7 @@ export function RightPanelSlot({
               </CollapsibleSection>
             )}
 
+            {selectedClip.kind !== 'audio' && <ClipKeyframesSection key={`kf-${selectedClip.id}`} clip={selectedClip} />}
             {selectedClip.kind !== 'audio' && <ClipMaskSection key={selectedClip.id} clip={selectedClip} />}
 
             {selectedClip.kind !== 'audio' && clipAnim && (

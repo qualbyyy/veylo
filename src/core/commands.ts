@@ -24,6 +24,13 @@ import {
   type TitleStyle,
 } from './effects';
 import {
+  normalizeClipKeyframes,
+  shiftKeyframesForSplit,
+  upsertKeyframe,
+  type ClipKeyframe,
+  type KeyframeEasing,
+} from './keyframes';
+import {
   createDefaultDocument,
   createDefaultTransform,
   createEntityId,
@@ -450,6 +457,7 @@ export interface AddClipInput {
   effects?: Partial<ClipEffects>;
   fade?: Partial<ClipFade>;
   mask?: Partial<ClipMaskSettings>;
+  keyframes?: ClipKeyframe[];
   transitionIn?: Partial<ClipTransition>;
   transform?: Partial<ClipTransform>;
   notes?: string;
@@ -531,6 +539,14 @@ export function addClip(input: AddClipInput = {}): TimelineClip {
     ...(input.effects ? { effects: normalizeClipEffects(input.effects) } : {}),
     ...(input.fade ? { fade: normalizeClipFade(input.fade) } : {}),
     ...(input.mask ? { mask: normalizeClipMask(input.mask) } : {}),
+    ...(input.keyframes?.length
+      ? {
+          keyframes: normalizeClipKeyframes(
+            input.keyframes,
+            roundTime(clampNumber(input.durationSec ?? defaultDur, MIN_CLIP_DURATION_SEC, 86400, defaultDur))
+          ),
+        }
+      : {}),
     ...(input.transitionIn ? { transitionIn: normalizeClipTransition(input.transitionIn) } : {}),
     transform: createDefaultTransform(input.transform),
     ...(typeof input.notes === 'string' ? { notes: input.notes } : {}),
@@ -548,13 +564,14 @@ export interface UpdateClipPatch
   extends Partial<
     Omit<
       TimelineClip,
-      'id' | 'transform' | 'effects' | 'fade' | 'transitionIn' | 'titleStyle' | 'chromaKey' | 'animations' | 'mask'
+      'id' | 'transform' | 'effects' | 'fade' | 'transitionIn' | 'titleStyle' | 'chromaKey' | 'animations' | 'mask' | 'keyframes'
     >
   > {
   transform?: Partial<ClipTransform>;
   effects?: Partial<ClipEffects>;
   fade?: Partial<ClipFade>;
   mask?: Partial<ClipMaskSettings>;
+  keyframes?: ClipKeyframe[];
   transitionIn?: Partial<ClipTransition>;
   titleStyle?: Partial<TitleStyle>;
   chromaKey?: Partial<ChromaKeySettings>;
@@ -582,6 +599,7 @@ export function updateClip(id: string, patch: UpdateClipPatch): TimelineClip | n
         titleStyle: patchTitleStyle,
         chromaKey: patchChromaKey,
         mask: patchMask,
+        keyframes: patchKeyframes,
         animations: patchAnimations,
         transform: patchTransform,
         ...restPatch
@@ -639,6 +657,21 @@ export function updateClip(id: string, patch: UpdateClipPatch): TimelineClip | n
           ? { chromaKey: normalizeChromaKey({ ...clip.chromaKey, ...patchChromaKey }) }
           : {}),
         ...(patchMask !== undefined ? { mask: normalizeClipMask({ ...clip.mask, ...patchMask }) } : {}),
+        ...(patchKeyframes !== undefined
+          ? {
+              keyframes: normalizeClipKeyframes(
+                patchKeyframes,
+                durationSec === clip.durationSec ? clip.durationSec : roundTime(clampNumber(durationSec, MIN_CLIP_DURATION_SEC, 86400, clip.durationSec))
+              ),
+            }
+          : durationSec !== clip.durationSec && clip.keyframes?.length
+            ? {
+                keyframes: normalizeClipKeyframes(
+                  clip.keyframes,
+                  roundTime(clampNumber(durationSec, MIN_CLIP_DURATION_SEC, 86400, clip.durationSec))
+                ),
+              }
+            : {}),
         ...(patchAnimations !== undefined
           ? { animations: normalizeClipAnimations({ ...clip.animations, ...patchAnimations }) }
           : {}),
@@ -811,6 +844,7 @@ export function splitClipAtTime(
       return doc;
     }
 
+    const splitKfs = shiftKeyframesForSplit(clip.keyframes, offset, roundTime(clip.durationSec - offset));
     const left: TimelineClip = {
       ...clip,
       durationSec: offset,
@@ -820,6 +854,7 @@ export function splitClipAtTime(
       ...(clip.transitionIn ? { transitionIn: { ...clip.transitionIn } } : {}),
       ...(clip.titleStyle ? { titleStyle: { ...clip.titleStyle } } : {}),
       ...(clip.mask ? { mask: { ...clip.mask } } : {}),
+      ...(splitKfs.left ? { keyframes: splitKfs.left } : { keyframes: undefined }),
     };
     const right: TimelineClip = {
       ...clip,
@@ -832,6 +867,7 @@ export function splitClipAtTime(
       ...(clip.fade ? { fade: { inSec: 0, outSec: clip.fade.outSec } } : {}),
       ...(clip.titleStyle ? { titleStyle: { ...clip.titleStyle } } : {}),
       ...(clip.mask ? { mask: { ...clip.mask } } : {}),
+      ...(splitKfs.right ? { keyframes: splitKfs.right } : { keyframes: undefined }),
     };
     result = { left, right };
 
@@ -902,6 +938,7 @@ export function duplicateClips(ids: string[]): TimelineClip[] {
         ...(clip.transitionIn ? { transitionIn: { ...clip.transitionIn } } : {}),
         ...(clip.titleStyle ? { titleStyle: { ...clip.titleStyle } } : {}),
         ...(clip.mask ? { mask: { ...clip.mask } } : {}),
+        ...(clip.keyframes?.length ? { keyframes: clip.keyframes.map((k) => ({ ...k, id: createEntityId('kf') })) } : {}),
       };
       copies.push(copy);
       created.push(copy);
@@ -1110,6 +1147,7 @@ export function copyClips(ids: string[]): number {
     ...(c.transitionIn ? { transitionIn: { ...c.transitionIn } } : {}),
     ...(c.titleStyle ? { titleStyle: { ...c.titleStyle } } : {}),
     ...(c.mask ? { mask: { ...c.mask } } : {}),
+    ...(c.keyframes?.length ? { keyframes: c.keyframes.map((k) => ({ ...k })) } : {}),
     ...(c.chromaKey ? { chromaKey: { ...c.chromaKey } } : {}),
     ...(c.animations ? { animations: { ...c.animations } } : {}),
   }));
@@ -1143,6 +1181,7 @@ export function pasteClipsAtTime(atSec: number): TimelineClip[] {
         ...(src.transitionIn ? { transitionIn: { ...src.transitionIn } } : {}),
         ...(src.titleStyle ? { titleStyle: { ...src.titleStyle } } : {}),
         ...(src.mask ? { mask: { ...src.mask } } : {}),
+        ...(src.keyframes?.length ? { keyframes: src.keyframes.map((k) => ({ ...k, id: createEntityId('kf') })) } : {}),
         ...(src.chromaKey ? { chromaKey: { ...src.chromaKey } } : {}),
         ...(src.animations ? { animations: { ...src.animations } } : {}),
       };
@@ -1207,6 +1246,62 @@ export function pasteClipStyle(clipIds: readonly string[]): number {
     return count > 0 ? { ...doc, clips } : doc;
   });
   return count;
+}
+
+/**
+ * Добавляет или обновляет ключевой кадр трансформации клипа в заданной локальной точке.
+ */
+export function setClipKeyframe(
+  clipId: string,
+  localSec: number,
+  easing: KeyframeEasing = 'easeInOut',
+  transformOverride?: ClipTransform
+): ClipKeyframe[] | null {
+  const clip = useDocumentStore.getState().doc.clips.find((c) => c.id === clipId);
+  if (!clip) return null;
+  const next = upsertKeyframe(
+    clip.keyframes,
+    localSec,
+    clip.durationSec,
+    transformOverride ?? clip.transform,
+    easing
+  );
+  updateClip(clipId, { keyframes: next });
+  return next;
+}
+
+export function updateClipKeyframeEasing(
+  clipId: string,
+  keyframeId: string,
+  easing: KeyframeEasing
+): boolean {
+  const clip = useDocumentStore.getState().doc.clips.find((c) => c.id === clipId);
+  if (!clip || !clip.keyframes?.length) return false;
+  let changed = false;
+  const next = clip.keyframes.map((k) => {
+    if (k.id !== keyframeId || k.easing === easing) return k;
+    changed = true;
+    return { ...k, easing };
+  });
+  if (!changed) return false;
+  updateClip(clipId, { keyframes: next });
+  return true;
+}
+
+export function deleteClipKeyframe(clipId: string, keyframeId: string): boolean {
+  const clip = useDocumentStore.getState().doc.clips.find((c) => c.id === clipId);
+  if (!clip || !clip.keyframes?.length) return false;
+  const next = clip.keyframes.filter((k) => k.id !== keyframeId);
+  if (next.length === clip.keyframes.length) return false;
+  updateClip(clipId, { keyframes: next });
+  return true;
+}
+
+export function clearClipKeyframes(clipId: string): boolean {
+  const clip = useDocumentStore.getState().doc.clips.find((c) => c.id === clipId);
+  if (!clip || !clip.keyframes?.length) return false;
+  updateClip(clipId, { keyframes: [] });
+  return true;
 }
 
 /**

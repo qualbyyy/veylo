@@ -7,6 +7,7 @@ import type {
   ClipTransition,
   TitleStyle,
 } from './effects';
+import type { ClipKeyframe } from './keyframes';
 
 export type ToolId = 'select' | 'razor' | 'trim' | 'hand' | 'zoom';
 
@@ -103,6 +104,8 @@ export interface TimelineClip {
   flipY?: boolean;
   /** Размытый фон для заполнения пустых полей под другой формат кадра. */
   blurFill?: boolean;
+  /** Ключевые кадры трансформации (позиция, масштаб, поворот, прозрачность). */
+  keyframes?: ClipKeyframe[];
   transform: ClipTransform;
   notes?: string;
 }
