@@ -1,11 +1,11 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   clearRecentProjects,
   loadRecentProjects,
   recordRecentProject,
   removeRecentProject,
 } from '../src/core/recentProjects';
-import { sanitizeSettings } from '../src/core/settings';
+import { sanitizeSettings, useSettingsStore } from '../src/core/settings';
 import {
   findShortcutConflict,
   matchShortcut,
@@ -59,6 +59,33 @@ describe('Settings, themes, shortcuts, recentProjects & WebMobileGate', () => {
     const explicitFile = sanitizeSettings({ ytdlpCookiesBrowser: null, ytdlpCookiesPath: '/tmp/cookies.txt' });
     expect(explicitFile.ytdlpCookiesBrowser).toBeNull();
     expect(explicitFile.ytdlpCookiesPath).toBe('/tmp/cookies.txt');
+  });
+
+  it('defaults old or invalid preview settings to half quality', () => {
+    expect(sanitizeSettings({}).previewQuality).toBe('half');
+    expect(sanitizeSettings({ previewQuality: 0.5 }).previewQuality).toBe('half');
+    expect(sanitizeSettings({ previewQuality: 'full' }).previewQuality).toBe('full');
+  });
+
+  it('restores the last preview quality from persisted settings', async () => {
+    vi.useFakeTimers();
+    try {
+      const { load, updateSettings } = useSettingsStore.getState();
+      await load();
+      expect(useSettingsStore.getState().settings.previewQuality).toBe('half');
+      updateSettings({ previewQuality: 'quarter' });
+      await vi.advanceTimersByTimeAsync(150);
+      expect(useSettingsStore.getState().settings.previewQuality).toBe('quarter');
+
+      updateSettings({ previewQuality: 'full' });
+      await load();
+      expect(useSettingsStore.getState().settings.previewQuality).toBe('quarter');
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+      localStorage.clear();
+      await useSettingsStore.getState().load();
+    }
   });
 
   it('has no default shortcut conflicts and detects overrides', () => {

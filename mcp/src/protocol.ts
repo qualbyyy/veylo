@@ -32,8 +32,8 @@ function assertProjectPath(rawPath: string): string {
     throw new Error('Укажите непустой путь к файлу');
   }
   const resolved = path.resolve(trimmed);
-  if (!resolved.toLowerCase().endsWith(PROJECT_EXT)) {
-    throw new Error(`Поддерживаются только файлы ${PROJECT_EXT}`);
+  if (!resolved.toLowerCase().endsWith(PROJECT_EXT) && !resolved.toLowerCase().endsWith('.timline')) {
+    throw new Error(`Поддерживаются только файлы ${PROJECT_EXT} и .timline`);
   }
   return resolved;
 }

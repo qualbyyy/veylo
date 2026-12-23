@@ -7,9 +7,20 @@ export interface ActiveClipLayer {
   localTimeSec: number;
   effectiveVolume: number;
   isAudible: boolean;
+  mediaKey?: string;
+  holdFrame?: boolean;
 }
 
-const MIN_PROJECT_DURATION_SEC = 5;
+interface VisualRenderClip {
+  clip: TimelineClip;
+  tailSec: number;
+  incomingCrossfade?: boolean;
+  mediaKey?: string;
+}
+
+const visualTracksCache = new WeakMap<TimlineDocument, ReadonlyMap<string, readonly VisualRenderClip[]>>();
+
+const EMPTY_PROJECT_DURATION_SEC = 5;
 const DEFAULT_SNAP_THRESHOLD_SEC = 0.15;
 
 function isVisualKind(kind: TimelineClip['kind']): boolean {
@@ -45,6 +56,69 @@ function localTimeSecFor(clip: TimelineClip, timeSec: number): number {
   return clip.sourceInSec + (timeSec - clip.startSec) * clip.speed;
 }
 
+export function getVisualRenderTracks(doc: TimlineDocument): ReadonlyMap<string, readonly VisualRenderClip[]> {
+  const cached = visualTracksCache.get(doc);
+  if (cached) return cached;
+
+  const tracks = new Map<string, VisualRenderClip[]>();
+  for (const clip of doc.clips) {
+    if (clip.disabled || !isVisualKind(clip.kind)) continue;
+    const track = tracks.get(clip.trackId) ?? [];
+    if (track.length === 0) tracks.set(clip.trackId, track);
+    track.push({ clip, tailSec: 0 });
+  }
+
+  for (const track of tracks.values()) {
+    const chronological = [...track].sort((a, b) => a.clip.startSec - b.clip.startSec);
+    for (let i = 1; i < chronological.length; i += 1) {
+      const incoming = chronological[i];
+      const outgoing = chronological[i - 1];
+      const start = incoming.clip.startSec;
+      const transition = incoming.clip.transitionIn;
+      if (transition?.type !== 'crossfade' || transition.durationSec <= 0 || outgoing.clip.startSec >= start ||
+          Math.abs(outgoing.clip.startSec + outgoing.clip.durationSec - start) > 0.002) continue;
+
+      const followingStart = chronological[i + 1]?.clip.startSec ?? Infinity;
+      outgoing.tailSec = Math.max(0, Math.min(transition.durationSec, incoming.clip.durationSec, followingStart - start));
+      if (!outgoing.tailSec) continue;
+      incoming.incomingCrossfade = true;
+      if (incoming.clip.kind === 'video' && incoming.clip.assetId === outgoing.clip.assetId && !outgoing.mediaKey) {
+        incoming.mediaKey = `${incoming.clip.assetId}\u0000${incoming.clip.trackId}:crossfade`;
+      }
+    }
+    for (let i = chronological.length - 1; i > 0; i -= 1) {
+      const incoming = chronological[i];
+      const outgoing = chronological[i - 1];
+      if (!incoming.incomingCrossfade) continue;
+      const outgoingIndex = track.indexOf(outgoing);
+      const incomingIndex = track.indexOf(incoming);
+      if (outgoingIndex > incomingIndex) {
+        track.splice(outgoingIndex, 1);
+        track.splice(incomingIndex, 0, outgoing);
+      }
+    }
+  }
+  visualTracksCache.set(doc, tracks);
+  return tracks;
+}
+
+export function getUpcomingCrossfade(
+  doc: TimlineDocument,
+  timeSec: number,
+  lookAheadSec: number
+): VisualRenderClip | undefined {
+  let next: VisualRenderClip | undefined;
+  for (const track of doc.tracks) {
+    if (track.hidden) continue;
+    for (const layer of getVisualRenderTracks(doc).get(track.id) ?? []) {
+      const delay = layer.clip.startSec - timeSec;
+      if (layer.incomingCrossfade && layer.clip.kind === 'video' && delay > 0 && delay <= lookAheadSec &&
+          (!next || layer.clip.startSec < next.clip.startSec)) next = layer;
+    }
+  }
+  return next;
+}
+
 export function getProjectDurationSec(doc: TimlineDocument): number {
   let maxEnd = 0;
   for (const clip of doc.clips) {
@@ -52,7 +126,7 @@ export function getProjectDurationSec(doc: TimlineDocument): number {
     const end = clip.startSec + Math.max(0, clip.durationSec);
     if (end > maxEnd) maxEnd = end;
   }
-  return Math.max(MIN_PROJECT_DURATION_SEC, maxEnd);
+  return maxEnd || EMPTY_PROJECT_DURATION_SEC;
 }
 
 export function timeToFrame(sec: number, fps: number): number {
@@ -84,12 +158,7 @@ export function getActiveVisualClips(doc: TimlineDocument, timeSec: number): Act
   const assets = assetMap(doc);
   const anySolo = doc.tracks.some((track) => track.solo);
 
-  const clipsByTrack = new Map<string, TimelineClip[]>();
-  for (const clip of doc.clips) {
-    const list = clipsByTrack.get(clip.trackId);
-    if (list) list.push(clip);
-    else clipsByTrack.set(clip.trackId, [clip]);
-  }
+  const clipsByTrack = getVisualRenderTracks(doc);
 
   const layers: ActiveClipLayer[] = [];
   // doc.tracks is ordered top-to-bottom (V2, V1, A1); iterate reversed for bottom-to-top compositing.
@@ -98,18 +167,24 @@ export function getActiveVisualClips(doc: TimlineDocument, timeSec: number): Act
     if (track.hidden) continue;
     const trackClips = clipsByTrack.get(track.id);
     if (!trackClips) continue;
-    for (const clip of trackClips) {
-      if (clip.disabled) continue;
-      if (!isVisualKind(clip.kind)) continue;
-      if (!isClipActiveAt(clip, timeSec)) continue;
+    for (const { clip, tailSec, mediaKey } of trackClips) {
+      const active = isClipActiveAt(clip, timeSec);
+      if (!active && (timeSec < clip.startSec || timeSec >= clip.startSec + clip.durationSec + tailSec)) continue;
       const asset = clip.assetId ? assets.get(clip.assetId) ?? null : null;
       const isAudible =
-        !track.muted && (!anySolo || track.solo) && !clip.muted && clampVolume(clip.volume) > 0;
+        active && !track.muted && (!anySolo || track.solo) && !clip.muted && clampVolume(clip.volume) > 0;
+      const localTime = localTimeSecFor(clip, timeSec);
+      const lastSourceFrame = asset && !active
+        ? Math.max(0, asset.durationSec - 1 / (asset.fps || doc.sequence.fps))
+        : Infinity;
+      const holdFrame = localTime >= lastSourceFrame;
       layers.push({
         clip,
         track: tracks.get(track.id) ?? track,
         asset,
-        localTimeSec: localTimeSecFor(clip, timeSec),
+        localTimeSec: Math.min(localTime, lastSourceFrame),
+        ...(holdFrame ? { holdFrame } : {}),
+        ...(mediaKey ? { mediaKey } : {}),
         effectiveVolume: clampVolume(clampVolume(track.volume) * clampVolume(clip.volume)),
         isAudible,
       });

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { roundStepped } from './math';
+import { HintTooltip } from '../HintTooltip';
 
 export function ScrubPill({
   label,
@@ -38,6 +39,7 @@ export function ScrubPill({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const trackRef = useRef<HTMLSpanElement | null>(null);
   const onChangeEndRef = useRef(onChangeEnd);
   onChangeEndRef.current = onChangeEnd;
   const dragRef = useRef<{
@@ -115,6 +117,7 @@ export function ScrubPill({
   }
 
   return (
+    <HintTooltip title="Перетащите бегунок (Shift — точнее), нажмите на число для ввода, Alt + клик — сброс" className="block min-w-0">
     <div
       role="slider"
       tabIndex={disabled ? -1 : 0}
@@ -144,7 +147,8 @@ export function ScrubPill({
           onChange(Math.min(safeMax, Math.max(min, defaultValue)));
           return;
         }
-        const rect = e.currentTarget.getBoundingClientRect();
+        const rect = trackRef.current?.getBoundingClientRect();
+        if (!rect || rect.width <= 0) return;
         if (typeof e.currentTarget.setPointerCapture === 'function') {
           try {
             e.currentTarget.setPointerCapture(e.pointerId);
@@ -153,10 +157,13 @@ export function ScrubPill({
           }
         }
         onChangeStart?.();
+        const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+        const next = roundStepped(min + ratio * (safeMax - min), min, step);
+        if (next !== clamped) onChange(next);
         dragRef.current = {
           startX: e.clientX,
-          startVal: clamped,
-          lastVal: clamped,
+          startVal: next,
+          lastVal: next,
           moved: false,
           width: Math.max(60, rect.width),
         };
@@ -187,30 +194,27 @@ export function ScrubPill({
         dragRef.current = null;
         if (!drag) return;
         onChangeEnd?.();
-        if (!drag.moved && !disabled) {
-          setDraft(formatNum(clamped));
-          setEditing(true);
-        }
       }}
       onPointerCancel={() => {
         abortActiveDrag();
       }}
-      title="Тяните влево/вправо (Shift — точнее), клик — ввод, Alt + клик — сброс"
-      className={`relative flex h-7 select-none items-center justify-between gap-2 overflow-hidden rounded-lg bg-ui-control px-2.5 text-[11px] outline-none transition-colors hover:bg-paper-hover focus-visible:ring-1 focus-visible:ring-paper-accent ${
+      className={`relative flex h-[60px] select-none flex-col items-start justify-center rounded-[18px] bg-ui-control px-3.5 pr-[53%] text-[12px] outline-none transition-colors focus-visible:ring-1 focus-visible:ring-paper-accent ${
         disabled ? 'cursor-default opacity-50' : 'cursor-ew-resize'
       } ${className}`}
     >
-      <span
-        className="pointer-events-none absolute inset-y-0 left-0 bg-paper-accent/25 transition-[width] duration-75"
-        style={{ width: `${percent}%` }}
-      />
+      <span ref={trackRef} aria-hidden="true" className="pointer-events-none absolute right-3.5 top-1/2 h-3.5 w-[38%] -translate-y-1/2 rounded-full bg-[var(--m-secondary-container)]">
+        <span className="absolute inset-y-0 left-0 rounded-full bg-[var(--m-primary)]" style={{ width: `${percent}%` }} />
+        <span className="absolute right-[5px] top-1/2 h-1 w-1 -translate-y-1/2 rounded-full bg-[var(--m-primary)] opacity-70" />
+        <span className="absolute top-1/2 h-[26px] w-[5px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--m-primary)] shadow-[0_0_0_3px_var(--color-ui-control)]" style={{ left: `clamp(2.5px, ${percent}%, calc(100% - 2.5px))` }} />
+      </span>
       {label && (
-        <span className="relative z-10 truncate text-paper-muted">{label}</span>
+        <span className="relative z-10 w-full truncate font-medium text-paper-ink">{label}</span>
       )}
-      <span className="relative z-10 ml-auto font-display text-[11px] font-medium text-paper-ink tabular-nums">
+      <button type="button" disabled={disabled} aria-label={`Изменить значение ${ariaLabel ?? label ?? ''}`} onPointerDown={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); setDraft(formatNum(clamped)); setEditing(true); }} className="relative z-10 mt-0.5 max-w-full truncate font-display text-[11px] text-paper-muted tabular-nums">
         {formatNum(clamped)}
         {unit}
-      </span>
+      </button>
     </div>
+    </HintTooltip>
   );
 }

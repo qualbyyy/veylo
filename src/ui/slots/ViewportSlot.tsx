@@ -11,9 +11,10 @@ import {
   SkipForward,
 } from 'lucide-react';
 import { updateClip } from '../../core/commands';
-import { useSettingsStore } from '../../core/settings';
+import { useSettingsStore, type PreviewQuality } from '../../core/settings';
 import { pauseHistory, resumeHistory, useDocumentStore } from '../../core/store';
 import {
+  captureViewportFrameDataUrl,
   getActivePipetteClipId,
   registerFrameCapture,
   setActivePipetteClipId,
@@ -24,7 +25,7 @@ import { estimatePlaybackAudioLevel } from '../../engine/audioMeter';
 import { getAssetPreview, subscribeAssetPreviews } from '../../engine/mediaThumbnails';
 import { mediaPool } from '../../engine/mediaPool';
 import { playbackEngine, type TransportSnapshot } from '../../engine/playbackEngine';
-import { formatTimecode } from '../../engine/timelineMath';
+import { formatTimecode, getActiveVisualClips, type ActiveClipLayer } from '../../engine/timelineMath';
 import { HintTooltip } from '../HintTooltip';
 import { WavySeekbar } from '../controls/WavySeekbar';
 
@@ -34,6 +35,12 @@ export interface ViewportHandle {
   resetZoom100: () => void;
   fitToView: () => void;
 }
+
+const PREVIEW_QUALITY_OPTIONS: Record<PreviewQuality, { label: string; next: PreviewQuality }> = {
+  full: { label: 'Полное', next: 'half' },
+  half: { label: '1/2', next: 'quarter' },
+  quarter: { label: '1/4', next: 'full' },
+};
 
 function parseTimecodeInput(raw: string, fps: number): number | null {
   const trimmed = raw.trim();
@@ -64,6 +71,7 @@ export const ViewportSlot = forwardRef<
   }
 >(function ViewportSlot({ onContextMenu, className = '' }, ref) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const loadingRef = useRef<HTMLDivElement | null>(null);
   const compositorRef = useRef<CanvasCompositor | null>(null);
   const timecodeRef = useRef<HTMLButtonElement | null>(null);
   const meterFillRef = useRef<HTMLDivElement | null>(null);
@@ -92,6 +100,8 @@ export const ViewportSlot = forwardRef<
   const setZoomPercent = useDocumentStore((s) => s.setZoomPercent);
   const clearSelection = useDocumentStore((s) => s.clearSelection);
   const wheelZoomSpeed = useSettingsStore((s) => s.settings.wheelZoomSpeed);
+  const previewQuality = useSettingsStore((s) => s.settings.previewQuality);
+  const qualityOption = PREVIEW_QUALITY_OPTIONS[previewQuality];
   const isFitView = zoomPercent === 100 && panOffset.x === 0 && panOffset.y === 0;
 
   useImperativeHandle(
@@ -116,22 +126,24 @@ export const ViewportSlot = forwardRef<
     const canvas = canvasRef.current;
     if (!canvas) return;
     const compositor = new CanvasCompositor(canvas, mediaPool);
+    compositor.setPreviewQuality(useSettingsStore.getState().settings.previewQuality);
+    mediaPool.setPreviewQuality(useSettingsStore.getState().settings.previewQuality);
     compositorRef.current = compositor;
+    let pausedFrameId: number | null = null;
+    let visualLayers: readonly ActiveClipLayer[] = [];
 
     const updateMeter = (timeSec: number) => {
+      const fill = meterFillRef.current;
+      if (!fill) return;
       const state = useDocumentStore.getState();
-      const playing = playbackEngine.getTransport().playing;
-      const meter = playing
+      const meter = playbackEngine.playing
         ? estimatePlaybackAudioLevel(
             state.doc,
             timeSec,
             (asset) => getAssetPreview(asset)?.waveformPeaks ?? null
           )
         : { level: 0, clipping: false };
-      const fill = meterFillRef.current;
-      if (fill) {
-        fill.style.transform = `scaleX(${meter.level.toFixed(3)})`;
-      }
+      fill.style.transform = `scaleX(${meter.level.toFixed(3)})`;
       const clipDot = meterClipRef.current;
       if (clipDot) {
         clipDot.style.opacity = meter.clipping ? '1' : '0';
@@ -140,54 +152,91 @@ export const ViewportSlot = forwardRef<
 
     const renderNow = (timeSec: number) => {
       const state = useDocumentStore.getState();
-      const tr = playbackEngine.getTransport();
-      mediaPool.syncPlayback(state.doc, timeSec, tr.playing, tr.playbackRate);
-      compositor.render(state.doc, timeSec, state.selectedClipIds);
-      if (timecodeRef.current) {
-        timecodeRef.current.textContent = formatTimecode(timeSec, state.doc.sequence.fps);
+      visualLayers = getActiveVisualClips(state.doc, timeSec);
+      mediaPool.syncPlayback(state.doc, timeSec, playbackEngine.playing, playbackEngine.playbackRate, visualLayers);
+      const pendingVideo = compositor.hasPendingVideo(visualLayers);
+      playbackEngine.setBuffering(playbackEngine.playing && pendingVideo);
+      if (playbackEngine.playing && pendingVideo) mediaPool.pauseAll();
+      if (loadingRef.current) loadingRef.current.hidden = !pendingVideo;
+      const loadingText = loadingRef.current?.querySelector('[data-loading-text]');
+      if (loadingText) {
+        const preparing = visualLayers.some(({ asset, mediaKey }) => asset && mediaPool.getEntry(mediaKey ?? asset.id)?.preparingProxy);
+        const label = preparing ? 'Подготовка видео для предпросмотра' : 'Загрузка видео';
+        if (loadingText.textContent !== label) loadingText.textContent = label;
+      }
+      compositor.render(state.doc, timeSec, state.selectedClipIds, visualLayers);
+      const timecode = timecodeRef.current;
+      if (timecode) {
+        const text = formatTimecode(timeSec, state.doc.sequence.fps);
+        if (timecode.textContent !== text) timecode.textContent = text;
       }
       updateMeter(timeSec);
     };
 
-    const unsubTime = playbackEngine.subscribeTime(renderNow, true);
+    const schedulePausedFrame = () => {
+      if (playbackEngine.playing || pausedFrameId !== null) return;
+      pausedFrameId = requestAnimationFrame(() => {
+        pausedFrameId = null;
+        if (!playbackEngine.playing) renderNow(playbackEngine.getTimeSec());
+      });
+    };
+    const unsubTime = playbackEngine.subscribeTime((timeSec) => {
+      if (playbackEngine.playing) renderNow(timeSec);
+      else schedulePausedFrame();
+    }, true);
     const unsubTransport = playbackEngine.subscribeTransport((snap) => {
       setTransport(snap);
       if (!snap.playing) {
         mediaPool.pauseAll();
+        schedulePausedFrame();
       }
-      renderNow(playbackEngine.getTimeSec());
     });
-    const unsubDoc = useDocumentStore.subscribe(() => {
-      renderNow(playbackEngine.getTimeSec());
+    const unsubDoc = useDocumentStore.subscribe((state, prev) => {
+      if (state.doc !== prev.doc || state.selectedClipIds !== prev.selectedClipIds) {
+        schedulePausedFrame();
+      }
+    });
+    const unsubMedia = mediaPool.subscribeFrameChanges((entry) => {
+      if (entry.kind !== 'audio' && visualLayers.some((layer) => layer.asset?.id === entry.assetId)) {
+        schedulePausedFrame();
+      }
+    });
+    const unsubSettings = useSettingsStore.subscribe((state, prev) => {
+      if (state.settings.previewQuality === prev.settings.previewQuality) return;
+      compositor.setPreviewQuality(state.settings.previewQuality);
+      mediaPool.setPreviewQuality(state.settings.previewQuality);
+      schedulePausedFrame();
     });
     const unsubPreviews = subscribeAssetPreviews(() => {
       updateMeter(playbackEngine.getTimeSec());
     });
+    registerFrameCapture(() => {
+      const { doc } = useDocumentStore.getState();
+      const timeSec = playbackEngine.getTimeSec();
+      if (pausedFrameId !== null) {
+        cancelAnimationFrame(pausedFrameId);
+        pausedFrameId = null;
+        renderNow(timeSec);
+      }
+      return compositor.captureFrame(doc, timeSec);
+    });
 
     return () => {
+      if (pausedFrameId !== null) cancelAnimationFrame(pausedFrameId);
+      registerFrameCapture(null);
       unsubTime();
       unsubTransport();
       unsubDoc();
+      unsubMedia();
+      unsubSettings();
       unsubPreviews();
+      playbackEngine.setBuffering(false);
       compositor.dispose();
       compositorRef.current = null;
     };
   }, []);
 
-  useEffect(() => {
-    const unsubPipette = subscribePipetteMode(setPipetteClipId);
-    registerFrameCapture(() => {
-      try {
-        return canvasRef.current?.toDataURL('image/png') ?? null;
-      } catch {
-        return null;
-      }
-    });
-    return () => {
-      unsubPipette();
-      registerFrameCapture(null);
-    };
-  }, []);
+  useEffect(() => subscribePipetteMode(setPipetteClipId), []);
 
   useEffect(() => {
     if (!compositorRef.current) return;
@@ -213,8 +262,8 @@ export const ViewportSlot = forwardRef<
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
     return {
-      canvasX: ((clientX - rect.left) / rect.width) * canvas.width,
-      canvasY: ((clientY - rect.top) / rect.height) * canvas.height,
+      canvasX: ((clientX - rect.left) / rect.width) * seqWidth,
+      canvasY: ((clientY - rect.top) / rect.height) * seqHeight,
       rect,
     };
   };
@@ -229,8 +278,8 @@ export const ViewportSlot = forwardRef<
     return 'nwse-resize';
   };
 
-  const getHandleHitRadius = (rect: DOMRect, canvas: HTMLCanvasElement): number => {
-    const cssToCanvas = canvas.width / Math.max(1, rect.width);
+  const getHandleHitRadius = (rect: DOMRect): number => {
+    const cssToCanvas = seqWidth / Math.max(1, rect.width);
     return Math.max(14, 16 * cssToCanvas);
   };
 
@@ -251,7 +300,7 @@ export const ViewportSlot = forwardRef<
       point.canvasX,
       point.canvasY,
       state.selectedClipIds,
-      getHandleHitRadius(point.rect, canvas)
+      getHandleHitRadius(point.rect)
     );
     if (handleHit) {
       const clip = state.doc.clips.find((c) => c.id === handleHit.clipId);
@@ -295,7 +344,7 @@ export const ViewportSlot = forwardRef<
       point.canvasX,
       point.canvasY,
       state.selectedClipIds,
-      getHandleHitRadius(point.rect, canvas)
+      getHandleHitRadius(point.rect)
     );
     if (handleHit) {
       const clip = state.doc.clips.find((c) => c.id === handleHit.clipId);
@@ -496,12 +545,12 @@ export const ViewportSlot = forwardRef<
           setZoomPercent(useDocumentStore.getState().zoomPercent + dir * step);
         }
       }}
-      className={`relative flex h-full min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-hidden bg-transparent ${className}`}
+      className={`@container/preview relative flex h-full min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-hidden bg-transparent ${className}`}
     >
       {/* Область кадра предпросмотра (тональный островок M3E) */}
       <div
         onPointerDown={handleStagePointerDown}
-        className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-[22px] bg-[var(--bg-panel)] p-4 ${stageCursor}`}
+        className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-[22px] bg-[var(--bg-panel)] p-4 [container-type:size] ${stageCursor}`}
       >
         <div
           onClick={(e) => {
@@ -511,6 +560,7 @@ export const ViewportSlot = forwardRef<
           }}
           style={{
             aspectRatio,
+            width: `min(100cqw, calc(100cqh * ${seqWidth / seqHeight}))`,
             transform: `translate3d(${panOffset.x}px, ${panOffset.y}px, 0) scale(${zoomPercent / 100})`,
           }}
           className="relative max-h-full max-w-full origin-center overflow-hidden rounded-[14px] bg-[#09090b] shadow-[var(--shadow-artboard)]"
@@ -524,8 +574,14 @@ export const ViewportSlot = forwardRef<
                 canvasRef.current.style.cursor = '';
               }
             }}
-            className="block h-full w-full object-contain"
+            className="absolute inset-0 block h-full w-full"
           />
+          <div ref={loadingRef} hidden className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/30 [\u0026[hidden]]:hidden" role="status" aria-label="Загрузка видео">
+            <div className="flex items-center gap-3 rounded-[18px] bg-[var(--bg-panel)] px-5 py-4 text-[13px] font-medium text-paper-ink">
+              <span className="h-5 w-5 animate-spin rounded-full border-2 border-[var(--m-secondary-container)] border-t-[var(--m-primary)]" />
+              <span data-loading-text>Загрузка видео</span>
+            </div>
+          </div>
           {snapGuides.x && (
             <div className="pointer-events-none absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-[var(--m-primary)]/90" />
           )}
@@ -561,7 +617,7 @@ export const ViewportSlot = forwardRef<
       {/* Плавающая капсула транспорта с волнистой полосой перемотки M3E */}
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex h-[46px] shrink-0 items-center gap-2.5 rounded-full bg-[var(--bg-panel)] pl-1.5 pr-2.5"
+        className="flex h-[46px] shrink-0 items-center gap-2.5 rounded-full bg-[var(--bg-panel)] pl-1.5 pr-2.5 @max-[520px]/preview:h-auto @max-[520px]/preview:flex-wrap @max-[520px]/preview:gap-y-0 @max-[520px]/preview:rounded-[20px] @max-[520px]/preview:py-1"
       >
         <div className="flex shrink-0 items-center gap-1">
           <HintTooltip
@@ -587,7 +643,7 @@ export const ViewportSlot = forwardRef<
               type="button"
               aria-label="В начало"
               onClick={() => playbackEngine.jumpToStart()}
-              className="ui-press ui-focus-ring hidden h-7 w-7 items-center justify-center rounded-full text-paper-muted hover:bg-ui-control hover:text-paper-ink sm:flex"
+              className="ui-press ui-focus-ring hidden h-7 w-7 items-center justify-center rounded-full text-paper-muted hover:bg-ui-control hover:text-paper-ink @min-[610px]/preview:flex"
             >
               <SkipBack className="h-3.5 w-3.5" strokeWidth={1.85} />
             </button>
@@ -617,7 +673,7 @@ export const ViewportSlot = forwardRef<
               type="button"
               aria-label="В конец"
               onClick={() => playbackEngine.jumpToEnd()}
-              className="ui-press ui-focus-ring hidden h-7 w-7 items-center justify-center rounded-full text-paper-muted hover:bg-ui-control hover:text-paper-ink sm:flex"
+              className="ui-press ui-focus-ring hidden h-7 w-7 items-center justify-center rounded-full text-paper-muted hover:bg-ui-control hover:text-paper-ink @min-[610px]/preview:flex"
             >
               <SkipForward className="h-3.5 w-3.5" strokeWidth={1.85} />
             </button>
@@ -673,9 +729,9 @@ export const ViewportSlot = forwardRef<
           )}
         </div>
 
-        <WavySeekbar durationSec={transport.durationSec} playing={transport.playing} />
+        <WavySeekbar durationSec={transport.durationSec} playing={transport.playing} className="min-w-6!" />
 
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1 @max-[520px]/preview:basis-full @max-[520px]/preview:justify-end">
           <HintTooltip
             title="Уровень звука (пик)"
             description="Расчётный пик воспроизведения по декодированным волнам"
@@ -683,7 +739,7 @@ export const ViewportSlot = forwardRef<
           >
             <div
               aria-label="Уровень звука (пик)"
-              className="hidden h-7 items-center gap-1 rounded-full px-1.5 xl:flex"
+              className="hidden h-7 items-center gap-1 rounded-full px-1.5 @min-[690px]/preview:flex"
             >
               <div className="relative h-1.5 w-12 overflow-hidden rounded-full bg-ui-control">
                 <div
@@ -704,9 +760,8 @@ export const ViewportSlot = forwardRef<
               type="button"
               aria-label="Сохранить кадр как PNG"
               onClick={() => {
-                const canvas = canvasRef.current;
-                if (!canvas) return;
-                const url = canvas.toDataURL('image/png');
+                const url = captureViewportFrameDataUrl();
+                if (!url) return;
                 const a = document.createElement('a');
                 const sec = Math.round(playbackEngine.getTimeSec());
                 a.href = url;
@@ -735,6 +790,20 @@ export const ViewportSlot = forwardRef<
               className="ui-press ui-focus-ring h-8 rounded-full px-2.5 text-[11px] font-medium tabular-nums text-paper-muted hover:bg-ui-control hover:text-paper-ink"
             >
               {isFitView ? 'Вписать' : `${zoomPercent}%`}
+            </button>
+          </HintTooltip>
+          <HintTooltip
+            title="Качество предпросмотра"
+            description={`Нажмите, чтобы переключить на «${PREVIEW_QUALITY_OPTIONS[qualityOption.next].label}»`}
+            side="top"
+          >
+            <button
+              type="button"
+              aria-label={`Качество предпросмотра, ${qualityOption.label}`}
+              onClick={() => useSettingsStore.getState().updateSettings({ previewQuality: qualityOption.next })}
+              className="ui-press ui-focus-ring h-8 w-[56px] rounded-full text-[11px] font-medium tabular-nums text-paper-muted hover:bg-ui-control hover:text-paper-ink"
+            >
+              {qualityOption.label}
             </button>
           </HintTooltip>
           <HintTooltip title="Зациклить воспроизведение" side="top">

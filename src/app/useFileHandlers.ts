@@ -4,6 +4,7 @@ import { loadDocument, resetDocument } from '../core/commands';
 import type { CreateDocumentInit } from '../core/types';
 import {
   openProjectDialog,
+  isProjectFileName,
   parseDocumentBytes,
   saveProjectDialog,
 } from '../core/documentFile';
@@ -134,7 +135,7 @@ export function useFileHandlers({
     let unsub: (() => void) | undefined;
     void subscribeFileDrop((paths) => {
       const projectMatch = paths.find((p) =>
-        p.toLowerCase().endsWith(`.${APP_CONFIG.fileExtension}`)
+        isProjectFileName(p)
       );
       if (projectMatch) {
         guardUnsaved('открыть перетащенный проект', async () => {
@@ -179,7 +180,7 @@ export function useFileHandlers({
       if (droppedFiles.length === 0) return;
 
       const projectFile = droppedFiles.find((f) =>
-        f.name.toLowerCase().endsWith(`.${APP_CONFIG.fileExtension}`)
+        isProjectFileName(f.name)
       );
       if (projectFile) {
         e.preventDefault();

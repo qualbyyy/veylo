@@ -19,7 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import type { MenuBarActions, MenuBarState } from '../app/useMenuModel';
-import { APP_CONFIG } from '../core/appConfig';
+import { BrandWordmark } from './BrandWordmark';
 import {
   duplicateClips,
   removeClips,
@@ -203,9 +203,7 @@ export function TopBar({
                 className="ui-press ui-focus-ring flex h-8 items-center gap-2 rounded-full px-2.5 transition-colors hover:bg-ui-control"
               >
                 <AppMark className="h-5 w-5" />
-                <span className="font-brand text-[13px] font-bold tracking-tight text-paper-ink">
-                  {APP_CONFIG.name}
-                </span>
+                <BrandWordmark className="h-[11px] text-paper-ink" />
               </button>
               <MenuBar state={menuState} actions={menuActions} />
             </div>
@@ -251,7 +249,7 @@ export function TopBar({
 
   return (
     <div className="shrink-0 px-2.5 pt-2.5">
-      <header className="grid h-[48px] grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 rounded-full bg-[var(--bg-panel)] px-2">
+      <header className="grid h-[48px] grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 rounded-full bg-[var(--bg-panel)] px-2">
         {/* Left: Back to projects + Project name */}
         <div className="flex min-w-0 items-center gap-2">
           <HintTooltip title="К списку проектов" side="bottom">
@@ -265,6 +263,8 @@ export function TopBar({
               <ChevronLeft className="h-4 w-4" strokeWidth={2} />
             </button>
           </HintTooltip>
+
+          <MenuBar state={menuState} actions={menuActions} />
 
           <div className="flex min-w-0 items-center gap-1.5">
             {isEditingName ? (
@@ -289,7 +289,7 @@ export function TopBar({
                 <button
                   type="button"
                   onClick={() => setIsEditingName(true)}
-                  className="ui-focus-ring max-w-[200px] truncate rounded-full px-2 py-1 text-[13px] font-semibold text-paper-ink transition-colors hover:bg-ui-control"
+                  className="ui-focus-ring max-w-[140px] truncate rounded-full px-2 py-1 text-[13px] font-semibold text-paper-ink transition-colors hover:bg-ui-control"
                 >
                   {docName}
                 </button>
@@ -317,7 +317,7 @@ export function TopBar({
           onDoubleClick={() => {
             if (desktop) void toggleMaximizeAppWindow();
           }}
-          className="hidden items-center justify-center md:flex"
+          className="invisible flex min-w-0 items-center justify-center 2xl:visible"
         >
           {singleSelectedClip ? (
             <div

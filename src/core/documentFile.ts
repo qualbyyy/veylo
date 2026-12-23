@@ -29,8 +29,12 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
-export function getProjectFileFilters(): FileFilter[] {
-  return [{ name: APP_CONFIG.fileFilterName, extensions: [APP_CONFIG.fileExtension] }];
+export function getProjectFileFilters(includeLegacy = false): FileFilter[] {
+  return [{ name: APP_CONFIG.fileFilterName, extensions: includeLegacy ? [APP_CONFIG.fileExtension, 'timline'] : [APP_CONFIG.fileExtension] }];
+}
+
+export function isProjectFileName(name: string): boolean {
+  return /\.(veylo|timline)$/i.test(name);
 }
 
 export function projectFileName(name: string): string {
@@ -348,7 +352,7 @@ export async function openProjectDialog(): Promise<{
 } | null> {
   const file = await pickOpenFile({
     title: `Открыть проект ${APP_CONFIG.name}`,
-    filters: getProjectFileFilters(),
+    filters: getProjectFileFilters(true),
   });
   if (!file) return null;
   const doc = parseDocumentBytes(file.bytes);

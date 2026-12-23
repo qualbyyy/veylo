@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { HintTooltip } from '../HintTooltip';
 
 export function SegmentedButton({
   active,
@@ -15,10 +16,9 @@ export function SegmentedButton({
   disabled?: boolean;
   className?: string;
 }) {
-  return (
+  const button = (
     <button
       type="button"
-      title={title}
       disabled={disabled}
       onClick={onClick}
       className={`ui-press flex h-7 min-w-0 flex-1 items-center justify-center gap-1 rounded-full px-3 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
@@ -30,4 +30,5 @@ export function SegmentedButton({
       {children}
     </button>
   );
+  return title ? <HintTooltip title={title} className="flex min-w-0 flex-1">{button}</HintTooltip> : button;
 }

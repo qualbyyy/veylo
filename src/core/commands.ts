@@ -580,6 +580,21 @@ export function updateClip(id: string, patch: UpdateClipPatch): TimelineClip | n
         transform: patchTransform,
         ...restPatch
       } = patch;
+      const speed = restPatch.speed === undefined
+        ? clip.speed
+        : clampNumber(restPatch.speed, 0.25, 4, clip.speed);
+      const sourceInSec = restPatch.sourceInSec === undefined
+        ? clip.sourceInSec
+        : roundTime(clampNumber(restPatch.sourceInSec, 0, 86400, clip.sourceInSec));
+      let durationSec = restPatch.durationSec ?? clip.durationSec;
+      if (speed !== clip.speed && (clip.kind === 'video' || clip.kind === 'audio')) {
+        const asset = doc.assets.find((item) => item.id === clip.assetId);
+        // Изменение скорости сохраняет выбранный фрагмент исходника.
+        durationSec = restPatch.durationSec ?? (clip.durationSec * clip.speed / speed);
+        if (asset && asset.durationSec > sourceInSec) {
+          durationSec = Math.min(durationSec, (asset.durationSec - sourceInSec) / speed);
+        }
+      }
       const next: TimelineClip = {
         ...clip,
         ...restPatch,
@@ -588,20 +603,11 @@ export function updateClip(id: string, patch: UpdateClipPatch): TimelineClip | n
           restPatch.startSec !== undefined
             ? roundTime(clampNumber(restPatch.startSec, 0, 86400, clip.startSec))
             : clip.startSec,
-        durationSec:
-          restPatch.durationSec !== undefined
-            ? roundTime(
-                clampNumber(restPatch.durationSec, MIN_CLIP_DURATION_SEC, 86400, clip.durationSec)
-              )
-            : clip.durationSec,
-        sourceInSec:
-          restPatch.sourceInSec !== undefined
-            ? roundTime(clampNumber(restPatch.sourceInSec, 0, 86400, clip.sourceInSec))
-            : clip.sourceInSec,
-        speed:
-          restPatch.speed !== undefined
-            ? clampNumber(restPatch.speed, 0.25, 4, clip.speed)
-            : clip.speed,
+        durationSec: durationSec === clip.durationSec
+          ? clip.durationSec
+          : roundTime(clampNumber(durationSec, MIN_CLIP_DURATION_SEC, 86400, clip.durationSec)),
+        sourceInSec,
+        speed,
         volume:
           restPatch.volume !== undefined
             ? clampNumber(restPatch.volume, 0, 2, clip.volume)

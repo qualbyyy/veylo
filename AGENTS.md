@@ -16,7 +16,7 @@
   - `compositor.ts` — `CanvasCompositor` (60 fps): эффекты, анимации, переходы, `flipX`/`flipY`, `blurFill`, хромакей в лёгком буфере до `480px` по ширине, `sampleCanvasHex` для пипетки, hit-test слоёв.
   - `ffmpegBridge.ts` — `buildFfmpegRenderPlan` с паритетом эффектов, `chromakey`/`colorkey` + `despill`, `hflip`/`vflip`, `blurFill`, поворота, `atempo`, фейдов и титров.
   - `ytdlpBridge.ts` — IPC-мост к `yt-dlp` (`checkYtdlp`, `searchYtdlp`, `startYtdlpDownload`, `cancelYtdlpDownload`, `subscribeYtdlpProgress`) и пресеты поиска.
-- `src-tauri/src/` — `media.rs` (`check_media_toolchain`, `probe_media_file`, `export_timeline`, `cancel_export`), `ytdlp.rs` (`check_ytdlp`, `search_ytdlp`, `download_ytdlp`, `cancel_ytdlp_download`), `mcp_bridge.rs`, `lib.rs`.
+- `src-tauri/src/` — `media.rs` (`check_media_toolchain`, `probe_media_file`, `export_timeline`, `cancel_export`), `ytdlp.rs` (`check_ytdlp`, `search_ytdlp`, `download_ytdlp`, `cancel_ytdlp_download`), `media_server.rs` (локальный HTTP Range-сервер для воспроизведения и перемотки в WebKitGTK), `mcp_bridge.rs`, `lib.rs`.
 - `src/ui/` — широкий 3-островковый макет (`App.tsx`):
   - `TopBar.tsx` — pill-шапка: назад, название, пресеты формата (`16:9`/`9:16`/`1:1`/`4:5`), Undo/Redo, ИИ, Настройки, «Экспорт».
   - `slots/LeftPanelSlot.tsx` — вкладки `Медиа` / `Поиск` (`YtdlpSearchPanel.tsx`) / `Эффекты` / `Слои`.
@@ -45,4 +45,6 @@
 6. **Веб-демо (`VITE_WEB_DEMO`):** Tauri API импортировать только динамически под `isTauri()`.
 7. **Ноль нативных контролов:** не использовать `<select>`, `<input type="range">`, `<input type="color">`, `window.alert/confirm/prompt` и нативные `title=` — только кастомные компоненты (`Select`, `Slider`, `HexColorRow`, `ContextMenu`, `HintTooltip`).
 8. **M3E без обводок и стекла:** в тёмной теме — безбордерные тональные заливки (`#0E1013` / `#13161A` / `#171A1F` / `#21252C` / `#A6C8FF` / `#203A5E`), без блюра/стекла и белых рамок.
-9. **Git:** в папке пока нет `.git`; коммиты/пуши/теги делать только по явному запросу.
+9. **Git:** репозиторий инициализирован, ветка `main`, начальный коммит `a83233a`; коммиты/пуши/теги делать только по явному запросу.
+10. **Видеокадры в WebKitGTK:** видео для Canvas и миниатюр подключать к DOM через `attachVideoFrameSource` и удалять после использования. Вне DOM или с `display: none` WebKitGTK может отдавать прозрачный кадр даже при `readyState = 4`. Полупрозрачное видео смешивать через промежуточный Canvas, иначе прямой `drawImage(video)` может заменить пиксели фона вместо смешивания.
+11. **Наплыв на стыке:** `getVisualRenderTracks` задаёт продолжение исходящего кадра для Canvas и FFmpeg. Положение, длительность и аудиодиапазоны клипов остаются в документе. Предпросмотр заранее подготавливает входящее видео ближайшего наплыва. Для стыка фрагментов одного файла позиции декодирования чередуются, чтобы не перематывать активный элемент на стыке.

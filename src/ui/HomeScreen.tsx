@@ -1,3 +1,4 @@
+import { BrandWordmark } from './BrandWordmark';
 import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeftRight,
@@ -424,11 +425,11 @@ export function HomeScreen({
                 {section === 'home' && 'Начало работы'}
                 {section === 'create' && 'Новый проект'}
                 {section === 'templates' && 'Форматы видео'}
-                {section === 'settings' && `Настройки ${APP_CONFIG.name}`}
+                {section === 'settings' && <>Настройки <BrandWordmark className="h-[15px]" /></>}
               </h1>
               <p className="mt-0.5 text-[12.5px] text-paper-muted">
                 {section === 'home' &&
-                  'Выберите готовый формат, откройте недавний проект или перетащите .timline в окно'}
+                  'Выберите готовый формат, откройте недавний проект или перетащите .veylo в окно'}
                 {section === 'create' &&
                   'Укажите размер кадра, частоту кадров и фон перед началом монтажа'}
                 {section === 'templates' &&

@@ -46,12 +46,12 @@ export interface AppConfig {
 }
 
 export const APP_CONFIG: AppConfig = {
-  name: 'Timline',
+  name: 'Veylo',
   id: 'timline',
   tagline: 'Локальный нелинейный видеоредактор',
   repositoryUrl: '',
-  fileExtension: 'timline',
-  fileFilterName: 'Проект Timline',
+  fileExtension: 'veylo',
+  fileFilterName: 'Проект Veylo',
   storagePrefix: 'timline',
   mcpRequestEvent: 'timline://mcp-request',
   touchpadPinchEvent: 'timline://touchpad-pinch',

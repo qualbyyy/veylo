@@ -10,6 +10,7 @@ import {
   normalizeClipEffects,
   normalizeTitleStyle,
 } from '../core/effects';
+import type { PreviewQuality } from '../core/settings';
 import { hexToRgb } from '../core/themes';
 import type { TimlineDocument } from '../core/types';
 import { mediaPool, type MediaPool } from './mediaPool';
@@ -21,14 +22,14 @@ export interface FrameRenderer {
   dispose(): void;
 }
 
-const MAX_PREVIEW_WIDTH = 1280;
-const MAX_PREVIEW_HEIGHT = 720;
+const PREVIEW_SCALES: Record<PreviewQuality, number> = { full: 1, half: 0.5, quarter: 0.25 };
+const MAX_HELD_FRAME_AGE_SEC = 0.35;
 
 export type ResizeCorner = 'nw' | 'ne' | 'se' | 'sw';
 
 export interface LayerHitBox {
   clipId: string;
-  /** Центр бокса в пикселях canvas предпросмотра. */
+  /** Центр бокса в координатах секвенции. */
   centerX: number;
   centerY: number;
   /** Размеры бокса до применения transform.scale. */
@@ -92,14 +93,12 @@ export function hitTestClipBox(
   return Math.abs(localX) <= box.boxW / 2 && Math.abs(localY) <= box.boxH / 2;
 }
 
-function fitPreviewDimensions(seqW: number, seqH: number): { width: number; height: number } {
-  const safeW = Math.max(160, Math.round(seqW || 1920));
-  const safeH = Math.max(160, Math.round(seqH || 1080));
-  const scale = Math.min(1, MAX_PREVIEW_WIDTH / safeW, MAX_PREVIEW_HEIGHT / safeH);
-  return {
-    width: Math.max(160, Math.round(safeW * scale)),
-    height: Math.max(90, Math.round(safeH * scale)),
-  };
+export function previewBufferSize(sequencePixels: number, quality: PreviewQuality): number {
+  return Math.max(1, Math.round(sequencePixels * PREVIEW_SCALES[quality]));
+}
+
+function hasVideoFrame(video: HTMLVideoElement): boolean {
+  return !video.seeking && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0;
 }
 
 function drawRoundedRect(
@@ -135,9 +134,15 @@ export class CanvasCompositor implements FrameRenderer {
   private keyCtx: CanvasRenderingContext2D | null = null;
   private pool: MediaPool;
   private showSafeGuides = false;
+  private previewQuality: PreviewQuality = 'half';
   private lastLayerBoxes: LayerHitBox[] = [];
   private lastRenderW = 0;
   private lastRenderH = 0;
+  private lastCompleteFrame: {
+    doc: TimlineDocument;
+    timeSec: number;
+    layers: readonly ActiveClipLayer[];
+  } | null = null;
 
   constructor(canvas: HTMLCanvasElement, pool: MediaPool = mediaPool) {
     this.canvas = canvas;
@@ -172,9 +177,9 @@ export class CanvasCompositor implements FrameRenderer {
   }
 
   sampleCanvasHex(canvasX: number, canvasY: number): string | null {
-    if (!this.ctx) return null;
-    const x = Math.max(0, Math.min(this.canvas.width - 1, Math.round(canvasX)));
-    const y = Math.max(0, Math.min(this.canvas.height - 1, Math.round(canvasY)));
+    if (!this.ctx || this.lastRenderW === 0 || this.lastRenderH === 0) return null;
+    const x = Math.max(0, Math.min(this.canvas.width - 1, Math.floor(canvasX * this.canvas.width / this.lastRenderW)));
+    const y = Math.max(0, Math.min(this.canvas.height - 1, Math.floor(canvasY * this.canvas.height / this.lastRenderH)));
     try {
       const px = this.ctx.getImageData(x, y, 1, 1).data;
       const hex = (n: number) => n.toString(16).padStart(2, '0');
@@ -188,46 +193,80 @@ export class CanvasCompositor implements FrameRenderer {
     this.showSafeGuides = enabled;
   }
 
+  setPreviewQuality(quality: PreviewQuality): void {
+    this.previewQuality = quality;
+  }
+
   resize(width: number, height: number): void {
-    const w = Math.max(160, Math.round(width));
-    const h = Math.max(90, Math.round(height));
-    if (this.canvas.width !== w || this.canvas.height !== h) {
-      this.canvas.width = w;
-      this.canvas.height = h;
+    if (this.canvas.width === width && this.canvas.height === height) return;
+    if (this.canvas.width !== width) this.canvas.width = width;
+    if (this.canvas.height !== height) this.canvas.height = height;
+    this.scratchCanvas = null;
+    this.scratchCtx = null;
+    this.keyCanvas = null;
+    this.keyCtx = null;
+    this.lastCompleteFrame = null;
+  }
+
+  hasPendingVideo(layers: readonly ActiveClipLayer[]): boolean {
+    return layers.some(({ clip, asset, mediaKey }) => {
+      if (clip.kind !== 'video' || !asset) return false;
+      const entry = this.pool.ensureAsset(asset, mediaKey);
+      return entry?.kind === 'video' && !entry.error && !hasVideoFrame(entry.element as HTMLVideoElement);
+    });
+  }
+
+  captureFrame(doc: TimlineDocument, timeSec: number): string | null {
+    const layers = getActiveVisualClips(doc, timeSec);
+    if (this.hasPendingVideo(layers)) return null;
+    const canvas = document.createElement('canvas');
+    const capture = new CanvasCompositor(canvas, this.pool);
+    capture.setPreviewQuality('full');
+    try {
+      if (!capture.ctx) return null;
+      capture.render(doc, timeSec, undefined, layers);
+      return canvas.toDataURL('image/png');
+    } catch {
+      return null;
+    } finally {
+      capture.dispose();
     }
   }
 
   render(
     doc: TimlineDocument,
     timeSec: number,
-    selectedClipIds: readonly string[] = []
+    selectedClipIds: readonly string[] = [],
+    layers: readonly ActiveClipLayer[] = getActiveVisualClips(doc, timeSec)
   ): void {
     const ctx = this.ctx;
     if (!ctx) return;
 
-    const seqW = Math.max(160, doc.sequence.width);
-    const seqH = Math.max(90, doc.sequence.height);
-    const preview = fitPreviewDimensions(seqW, seqH);
-    this.resize(preview.width, preview.height);
+    const pendingVideo = this.hasPendingVideo(layers);
+    const lastFrame = this.lastCompleteFrame;
+    // Не копируем видеокадры в дополнительные буферы, пока декодируется соседний кадр.
+    if (pendingVideo && lastFrame?.doc === doc &&
+        Math.abs(lastFrame.timeSec - timeSec) <= MAX_HELD_FRAME_AGE_SEC &&
+        lastFrame.layers.length === layers.length &&
+        layers.every((layer, index) => layer.clip === lastFrame.layers[index].clip)) return;
 
-    const renderW = this.canvas.width;
-    const renderH = this.canvas.height;
-    const coordScale = renderW / seqW;
-    this.lastLayerBoxes = [];
+    const renderW = doc.sequence.width;
+    const renderH = doc.sequence.height;
+    this.resize(previewBufferSize(renderW, this.previewQuality), previewBufferSize(renderH, this.previewQuality));
+    this.lastCompleteFrame = pendingVideo ? null : { doc, timeSec, layers };
+    this.lastLayerBoxes.length = 0;
     this.lastRenderW = renderW;
     this.lastRenderH = renderH;
 
     // 1. Фон секвенции
     ctx.save();
+    ctx.setTransform(this.canvas.width / renderW, 0, 0, this.canvas.height / renderH, 0, 0);
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'source-over';
     ctx.fillStyle = doc.sequence.backgroundColor || '#09090b';
     ctx.fillRect(0, 0, renderW, renderH);
 
     // 2. Визуальные клипы снизу вверх
-    const layers = getActiveVisualClips(doc, timeSec);
-    const selectedSet = selectedClipIds.length > 0 ? new Set(selectedClipIds) : null;
-
     for (const layer of layers) {
       this.drawLayer(
         ctx,
@@ -236,8 +275,7 @@ export class CanvasCompositor implements FrameRenderer {
         timeSec,
         renderW,
         renderH,
-        coordScale,
-        selectedSet?.has(layer.clip.id) ?? false
+        selectedClipIds.includes(layer.clip.id)
       );
     }
 
@@ -294,13 +332,12 @@ export class CanvasCompositor implements FrameRenderer {
     tr: ActiveClipLayer['clip']['transform'],
     renderW: number,
     renderH: number,
-    coordScale: number,
     bounds: { boxW: number; boxH: number }
   ): void {
     this.lastLayerBoxes.push({
       clipId,
-      centerX: renderW / 2 + tr.x * coordScale,
-      centerY: renderH / 2 + tr.y * coordScale,
+      centerX: renderW / 2 + tr.x,
+      centerY: renderH / 2 + tr.y,
       boxW: bounds.boxW,
       boxH: bounds.boxH,
       scale: tr.scale,
@@ -315,7 +352,6 @@ export class CanvasCompositor implements FrameRenderer {
     timelineSec: number,
     renderW: number,
     renderH: number,
-    coordScale: number,
     isSelected: boolean
   ): void {
     const { clip } = layer;
@@ -333,16 +369,21 @@ export class CanvasCompositor implements FrameRenderer {
     if (finalAlpha <= 0.001) return;
 
     const effects = clip.effects ? normalizeClipEffects(clip.effects) : null;
+    const pixelScale = this.canvas.width / renderW;
     const motionEffect = effects?.motionEffect ?? 'none';
     const chromaKey = clip.chromaKey?.enabled ? normalizeChromaKey(clip.chromaKey) : null;
 
-    // Переходы: шторки, слайд, зум, размытие
+    // Переходы: шторки, диафрагма, слайд, зум, поворот, размытие, вспышка
     let trDx = (animTr.dxPct / 100) * renderW;
     let trDy = (animTr.dyPct / 100) * renderH;
     let trScaleMul = animTr.scaleMul;
     let trRotDelta = animTr.rotDeg;
     let trExtraBlur = animTr.blurPx;
-    let wipeTransition: { type: 'wipeLeft' | 'wipeRight'; progress: number } | null = null;
+    let flashAlpha = 0;
+    let wipeTransition: {
+      type: 'wipeLeft' | 'wipeRight' | 'wipeUp' | 'wipeDown' | 'iris';
+      progress: number;
+    } | null = null;
 
     if (
       clip.transitionIn &&
@@ -352,16 +393,42 @@ export class CanvasCompositor implements FrameRenderer {
     ) {
       const p = Math.max(0, Math.min(1, clipLocalSec / clip.transitionIn.durationSec));
       const e = 1 - (1 - p) ** 3;
-      if (clip.transitionIn.type === 'wipeLeft' || clip.transitionIn.type === 'wipeRight') {
-        wipeTransition = { type: clip.transitionIn.type, progress: p };
-      } else if (clip.transitionIn.type === 'zoomIn') {
-        trScaleMul *= 1.35 - 0.35 * e;
-      } else if (clip.transitionIn.type === 'slideLeft') {
-        trDx += (1 - e) * renderW;
-      } else if (clip.transitionIn.type === 'slideRight') {
-        trDx -= (1 - e) * renderW;
-      } else if (clip.transitionIn.type === 'blur') {
-        trExtraBlur += (1 - e) * 18;
+      switch (clip.transitionIn.type) {
+        case 'wipeLeft':
+        case 'wipeRight':
+        case 'wipeUp':
+        case 'wipeDown':
+        case 'iris':
+          wipeTransition = { type: clip.transitionIn.type, progress: p };
+          break;
+        case 'dipWhite':
+          flashAlpha = 1 - p;
+          break;
+        case 'zoomIn':
+          trScaleMul *= 1.35 - 0.35 * e;
+          break;
+        case 'zoomOut':
+          trScaleMul *= 0.65 + 0.35 * e;
+          break;
+        case 'slideLeft':
+          trDx += (1 - e) * renderW;
+          break;
+        case 'slideRight':
+          trDx -= (1 - e) * renderW;
+          break;
+        case 'slideUp':
+          trDy += (1 - e) * renderH;
+          break;
+        case 'slideDown':
+          trDy -= (1 - e) * renderH;
+          break;
+        case 'spin':
+          trRotDelta += (1 - e) * -180;
+          trScaleMul *= Math.max(0.15, 0.4 + 0.6 * e);
+          break;
+        case 'blur':
+          trExtraBlur += (1 - e) * 18;
+          break;
       }
     }
 
@@ -379,8 +446,8 @@ export class CanvasCompositor implements FrameRenderer {
 
     const effectiveTr: ActiveClipLayer['clip']['transform'] = {
       ...tr,
-      x: tr.x + trDx / Math.max(0.01, coordScale),
-      y: tr.y + trDy / Math.max(0.01, coordScale),
+      x: tr.x + trDx,
+      y: tr.y + trDy,
       scale: tr.scale * trScaleMul,
       rotationDeg: tr.rotationDeg + trRotDelta,
     };
@@ -388,7 +455,8 @@ export class CanvasCompositor implements FrameRenderer {
     const useEffects =
       (effects !== null && hasActiveEffects(effects)) ||
       trExtraBlur > 0.1 ||
-      chromaKey !== null;
+      // WebKitGTK может заменить пиксели полупрозрачным видео вместо смешивания с нижним слоем.
+      (clip.kind === 'video' && finalAlpha < 1);
 
     ctx.save();
 
@@ -397,31 +465,39 @@ export class CanvasCompositor implements FrameRenderer {
       this.drawBlurFillBackdrop(ctx, layer, renderW, renderH);
     }
 
-    // Шторка-переход (wipe) через clip-rect
+    // Шторка-переход (wipe) или круговая диафрагма (iris) через clip
     if (wipeTransition) {
       ctx.beginPath();
       if (wipeTransition.type === 'wipeLeft') {
         const w = renderW * wipeTransition.progress;
         ctx.rect(renderW - w, 0, w, renderH);
-      } else {
+      } else if (wipeTransition.type === 'wipeRight') {
         ctx.rect(0, 0, renderW * wipeTransition.progress, renderH);
+      } else if (wipeTransition.type === 'wipeUp') {
+        const h = renderH * wipeTransition.progress;
+        ctx.rect(0, renderH - h, renderW, h);
+      } else if (wipeTransition.type === 'wipeDown') {
+        ctx.rect(0, 0, renderW, renderH * wipeTransition.progress);
+      } else if (wipeTransition.type === 'iris') {
+        const maxR = Math.hypot(renderW, renderH) / 2;
+        ctx.arc(renderW / 2, renderH / 2, maxR * wipeTransition.progress, 0, Math.PI * 2);
       }
       ctx.clip();
     }
 
     if (useEffects) {
-      const sctx = this.ensureScratch(renderW, renderH);
+      const sctx = this.ensureScratch(this.canvas.width, this.canvas.height);
       if (sctx && this.scratchCanvas) {
         sctx.save();
-        sctx.setTransform(1, 0, 0, 1, 0, 0);
+        sctx.setTransform(pixelScale, 0, 0, this.canvas.height / renderH, 0, 0);
         sctx.clearRect(0, 0, renderW, renderH);
-        sctx.globalAlpha = 1;
-        sctx.globalCompositeOperation = 'source-over';
 
-        const baseFilter = effects ? buildCanvasFilterString(effects) : 'none';
+        const baseFilter = effects
+          ? buildCanvasFilterString(effects.blurPx > 0 ? { ...effects, blurPx: effects.blurPx * pixelScale } : effects)
+          : 'none';
         const combinedFilter =
           trExtraBlur > 0.1
-            ? `${baseFilter === 'none' ? '' : `${baseFilter} `}blur(${trExtraBlur.toFixed(1)}px)`
+            ? `${baseFilter === 'none' ? '' : `${baseFilter} `}blur(${(trExtraBlur * pixelScale).toFixed(1)}px)`
             : baseFilter;
         if ('filter' in sctx) {
           sctx.filter = combinedFilter;
@@ -433,11 +509,10 @@ export class CanvasCompositor implements FrameRenderer {
           doc,
           renderW,
           renderH,
-          coordScale,
           effectiveTr,
           chromaKey
         );
-        this.recordLayerBox(clip.id, effectiveTr, renderW, renderH, coordScale, bounds);
+        this.recordLayerBox(clip.id, effectiveTr, renderW, renderH, bounds);
         if ('filter' in sctx) {
           sctx.filter = 'none';
         }
@@ -484,9 +559,9 @@ export class CanvasCompositor implements FrameRenderer {
 
         if (motionEffect === 'glow') {
           ctx.save();
-          if ('filter' in ctx) ctx.filter = 'blur(12px) saturate(1.4)';
+          if ('filter' in ctx) ctx.filter = `blur(${12 * pixelScale}px) saturate(1.4)`;
           ctx.globalAlpha = finalAlpha * 0.45;
-          ctx.drawImage(this.scratchCanvas, 0, 0);
+          ctx.drawImage(this.scratchCanvas, 0, 0, renderW, renderH);
           ctx.restore();
         }
 
@@ -495,17 +570,26 @@ export class CanvasCompositor implements FrameRenderer {
           ctx.save();
           ctx.globalAlpha = finalAlpha * 0.28;
           ctx.globalCompositeOperation = 'screen';
-          ctx.drawImage(this.scratchCanvas, -offset, 0);
-          ctx.drawImage(this.scratchCanvas, offset, 0);
+          ctx.drawImage(this.scratchCanvas, -offset, 0, renderW, renderH);
+          ctx.drawImage(this.scratchCanvas, offset, 0, renderW, renderH);
           ctx.restore();
         }
 
-        ctx.drawImage(this.scratchCanvas, 0, 0);
+        ctx.drawImage(this.scratchCanvas, 0, 0, renderW, renderH);
+
+        if (flashAlpha > 0.001) {
+          ctx.save();
+          ctx.globalCompositeOperation = 'source-over';
+          ctx.globalAlpha = flashAlpha;
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, renderW, renderH);
+          ctx.restore();
+        }
 
         if (isSelected) {
           ctx.globalCompositeOperation = 'source-over';
           ctx.globalAlpha = 1;
-          this.drawSelectionOutline(ctx, effectiveTr, renderW, renderH, coordScale, bounds.boxW, bounds.boxH);
+          this.drawSelectionOutline(ctx, effectiveTr, renderW, renderH, bounds.boxW, bounds.boxH);
         }
 
         ctx.restore();
@@ -523,15 +607,22 @@ export class CanvasCompositor implements FrameRenderer {
       doc,
       renderW,
       renderH,
-      coordScale,
       effectiveTr,
       chromaKey
     );
-    this.recordLayerBox(clip.id, effectiveTr, renderW, renderH, coordScale, bounds);
+    this.recordLayerBox(clip.id, effectiveTr, renderW, renderH, bounds);
+    if (flashAlpha > 0.001) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = flashAlpha;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, renderW, renderH);
+      ctx.restore();
+    }
     if (isSelected) {
       ctx.globalCompositeOperation = 'source-over';
       ctx.globalAlpha = 1;
-      this.drawSelectionOutline(ctx, effectiveTr, renderW, renderH, coordScale, bounds.boxW, bounds.boxH);
+      this.drawSelectionOutline(ctx, effectiveTr, renderW, renderH, bounds.boxW, bounds.boxH);
     }
     ctx.restore();
   }
@@ -544,7 +635,7 @@ export class CanvasCompositor implements FrameRenderer {
   ): void {
     const asset = layer.asset;
     if (!asset) return;
-    const entry = this.pool.ensureAsset(asset);
+    const entry = this.pool.ensureAsset(asset, layer.mediaKey);
     const source =
       layer.clip.kind === 'image' && entry?.kind === 'image'
         ? (entry.element as HTMLImageElement)
@@ -552,17 +643,17 @@ export class CanvasCompositor implements FrameRenderer {
           ? (entry.element as HTMLVideoElement)
           : null;
     if (!source) return;
-    const sw =
-      source instanceof HTMLVideoElement ? source.videoWidth : source.naturalWidth;
-    const sh =
-      source instanceof HTMLVideoElement ? source.videoHeight : source.naturalHeight;
+    const isVideo = source instanceof HTMLVideoElement;
+    if (isVideo && !hasVideoFrame(source)) return;
+    const sw = isVideo ? source.videoWidth : source.naturalWidth;
+    const sh = isVideo ? source.videoHeight : source.naturalHeight;
     if (sw <= 0 || sh <= 0) return;
 
     const cover = Math.max(renderW / sw, renderH / sh) * 1.08;
     const dw = sw * cover;
     const dh = sh * cover;
     ctx.save();
-    if ('filter' in ctx) ctx.filter = 'blur(22px) brightness(0.68)';
+    if ('filter' in ctx) ctx.filter = `blur(${22 * this.canvas.width / renderW}px) brightness(0.68)`;
     ctx.drawImage(source, (renderW - dw) / 2, (renderH - dh) / 2, dw, dh);
     ctx.restore();
   }
@@ -572,12 +663,11 @@ export class CanvasCompositor implements FrameRenderer {
     tr: ActiveClipLayer['clip']['transform'],
     renderW: number,
     renderH: number,
-    coordScale: number,
     boxW: number,
     boxH: number
   ): void {
-    const centerX = renderW / 2 + tr.x * coordScale;
-    const centerY = renderH / 2 + tr.y * coordScale;
+    const centerX = renderW / 2 + tr.x;
+    const centerY = renderH / 2 + tr.y;
     const corners = getLayerCornerPoints({
       clipId: '',
       centerX,
@@ -597,7 +687,7 @@ export class CanvasCompositor implements FrameRenderer {
     ctx.lineTo(order[3].x, order[3].y);
     ctx.closePath();
     ctx.strokeStyle = 'rgba(166, 200, 255, 0.96)';
-    ctx.lineWidth = Math.max(1.8, 2.2 * coordScale);
+    ctx.lineWidth = 2.2;
     ctx.stroke();
 
     // Постоянный экранный размер угловых ручек масштабирования (не раздуваются/не исчезают от scale)
@@ -623,11 +713,10 @@ export class CanvasCompositor implements FrameRenderer {
     boxH: number,
     chromaKey: ReturnType<typeof normalizeChromaKey>
   ): void {
-    // На 3.6 ГБ ОЗУ считаем маску хромакея в лёгком буфере до 480px по ширине
-    const maxKeyW = 480;
-    const scale = Math.min(1, maxKeyW / Math.max(1, boxW));
-    const kw = Math.max(16, Math.round(boxW * scale));
-    const kh = Math.max(16, Math.round(boxH * scale));
+    // Маска уменьшается вместе с предпросмотром. Ограничиваем длинную сторону и у вертикальных кадров.
+    const scale = Math.min(1, 480 / Math.max(boxW, boxH)) * PREVIEW_SCALES[this.previewQuality];
+    const kw = Math.max(1, Math.round(boxW * scale));
+    const kh = Math.max(1, Math.round(boxH * scale));
     const kctx = this.ensureKeyScratch(kw, kh);
     if (!kctx || !this.keyCanvas) {
       ctx.drawImage(source, -boxW / 2, -boxH / 2, boxW, boxH);
@@ -652,7 +741,6 @@ export class CanvasCompositor implements FrameRenderer {
     doc: TimlineDocument,
     renderW: number,
     renderH: number,
-    coordScale: number,
     trOverride?: ActiveClipLayer['clip']['transform'],
     chromaKey?: ReturnType<typeof normalizeChromaKey> | null
   ): { boxW: number; boxH: number } {
@@ -660,7 +748,7 @@ export class CanvasCompositor implements FrameRenderer {
     const tr = trOverride ?? clip.transform;
 
     ctx.save();
-    ctx.translate(renderW / 2 + tr.x * coordScale, renderH / 2 + tr.y * coordScale);
+    ctx.translate(renderW / 2 + tr.x, renderH / 2 + tr.y);
     if (tr.rotationDeg !== 0) {
       ctx.rotate((tr.rotationDeg * Math.PI) / 180);
     }
@@ -710,7 +798,7 @@ export class CanvasCompositor implements FrameRenderer {
         ctx.fillStyle = hexToRgba(style.backgroundColor, style.backgroundOpacity);
         ctx.fill();
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
-        ctx.lineWidth = Math.max(1, coordScale * 1.5);
+        ctx.lineWidth = 1.5;
         ctx.stroke();
 
         if (hasAccent) {
@@ -737,14 +825,14 @@ export class CanvasCompositor implements FrameRenderer {
 
       if (style.shadow) {
         ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
-        ctx.shadowBlur = Math.max(4, fontSize * 0.18);
+        ctx.shadowBlur = Math.max(4, fontSize * 0.18) * this.canvas.width / renderW;
         ctx.shadowOffsetX = 0;
-        ctx.shadowOffsetY = Math.max(1, fontSize * 0.05);
+        ctx.shadowOffsetY = Math.max(1, fontSize * 0.05) * this.canvas.height / renderH;
       }
 
       if (style.outlineWidth > 0.1) {
         ctx.strokeStyle = style.outlineColor;
-        ctx.lineWidth = Math.max(1, style.outlineWidth * coordScale * 1.5);
+        ctx.lineWidth = Math.max(1, style.outlineWidth * 1.5);
         ctx.lineJoin = 'round';
         ctx.strokeText(text, textX, 1, renderW * 0.88);
       }
@@ -753,7 +841,7 @@ export class CanvasCompositor implements FrameRenderer {
       ctx.fillText(text, textX, 1, renderW * 0.88);
       ctx.shadowColor = 'transparent';
     } else if (clip.kind === 'image' && asset) {
-      const entry = this.pool.ensureAsset(asset);
+      const entry = this.pool.ensureAsset(asset, layer.mediaKey);
       const img = entry?.kind === 'image' ? (entry.element as HTMLImageElement) : null;
       if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
         const fit = Math.min(renderW / img.naturalWidth, renderH / img.naturalHeight);
@@ -775,9 +863,9 @@ export class CanvasCompositor implements FrameRenderer {
         );
       }
     } else if (clip.kind === 'video' && asset) {
-      const entry = this.pool.ensureAsset(asset);
+      const entry = this.pool.ensureAsset(asset, layer.mediaKey);
       const video = entry?.kind === 'video' ? (entry.element as HTMLVideoElement) : null;
-      if (video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+      if (video && hasVideoFrame(video)) {
         const fit = Math.min(renderW / video.videoWidth, renderH / video.videoHeight);
         boxW = video.videoWidth * fit;
         boxH = video.videoHeight * fit;
@@ -786,7 +874,7 @@ export class CanvasCompositor implements FrameRenderer {
         } else {
           ctx.drawImage(video, -boxW / 2, -boxH / 2, boxW, boxH);
         }
-      } else {
+      } else if (entry?.error) {
         const resLabel =
           asset.width && asset.height ? `${asset.width}×${asset.height}` : 'Видео';
         const tc = formatTimecode(layer.localTimeSec, doc.sequence.fps);
@@ -854,5 +942,6 @@ export class CanvasCompositor implements FrameRenderer {
     this.scratchCanvas = null;
     this.keyCtx = null;
     this.keyCanvas = null;
+    this.lastCompleteFrame = null;
   }
 }

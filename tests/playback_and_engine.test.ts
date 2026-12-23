@@ -5,6 +5,7 @@ import {
   getLayerCornerPoints,
   hitTestClipBox,
   hitTestResizeHandle,
+  previewBufferSize,
   type LayerHitBox,
 } from '../src/engine/compositor';
 import { buildFfmpegRenderPlan } from '../src/engine/ffmpegBridge';
@@ -23,6 +24,21 @@ import {
 } from '../src/engine/timelineMath';
 
 describe('Video engine: timelineMath, PlaybackEngine & FFmpeg render plan', () => {
+  it.each([
+    ['full', 1920, 1080],
+    ['half', 960, 540],
+    ['quarter', 480, 270],
+  ] as const)('sizes both landscape and portrait preview buffers at %s quality', (quality, long, short) => {
+    expect([previewBufferSize(1920, quality), previewBufferSize(1080, quality)]).toEqual([long, short]);
+    expect([previewBufferSize(1080, quality), previewBufferSize(1920, quality)]).toEqual([short, long]);
+  });
+
+  it('rounds odd preview dimensions and keeps the backing buffer nonempty', () => {
+    expect(previewBufferSize(1081, 'half')).toBe(541);
+    expect(previewBufferSize(1079, 'quarter')).toBe(270);
+    expect(previewBufferSize(1, 'quarter')).toBe(1);
+  });
+
   it('formats timecodes, converts frames and computes project duration', () => {
     expect(formatTimecode(0, 30)).toBe('00:00:00:00');
     expect(formatTimecode(65.5, 30)).toBe('00:01:05:15');

@@ -36,6 +36,7 @@ export class PlaybackEngine {
   fps = 30;
   rafId: number | null = null;
   lastFrameTs = 0;
+  private buffering = false;
 
   private timeListeners = new Set<TimeListener>();
   private transportListeners = new Set<TransportListener>();
@@ -93,10 +94,17 @@ export class PlaybackEngine {
   pause(): void {
     const wasPlaying = this.playing;
     this.playing = false;
+    this.buffering = false;
     this.stopLoop();
     if (wasPlaying) {
       this.notifyTransport();
     }
+  }
+
+  setBuffering(buffering: boolean): void {
+    if (this.buffering === buffering) return;
+    this.buffering = buffering;
+    this.lastFrameTs = nowSec();
   }
 
   togglePlay(): void {
@@ -245,6 +253,11 @@ export class PlaybackEngine {
     if (!Number.isFinite(delta) || delta < 0) delta = 0;
     if (delta > MAX_FRAME_DELTA_SEC) delta = MAX_FRAME_DELTA_SEC;
     this.lastFrameTs = now;
+
+    if (this.buffering) {
+      this.notifyTime();
+      return;
+    }
 
     const rate = this.playbackRate;
     if (rate === 0) {

@@ -20,6 +20,7 @@ import type { TimlineDocument } from './types';
 export type PanelArrangement = 'default' | 'swapped';
 export type ToolbarPosition = 'left' | 'right' | 'floating';
 export type ToolbarOrientation = 'vertical' | 'horizontal';
+export type PreviewQuality = 'full' | 'half' | 'quarter';
 
 export interface AppSettings {
   themeId: ThemeId;
@@ -41,6 +42,7 @@ export interface AppSettings {
   autosaveEnabled: boolean;
   autosaveIntervalSec: number;
   wheelZoomSpeed: number;
+  previewQuality: PreviewQuality;
   hideAi: boolean;
   mcpEnabled: boolean;
   ytdlpCookiesBrowser: string | null;
@@ -85,6 +87,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autosaveEnabled: true,
   autosaveIntervalSec: 30,
   wheelZoomSpeed: 1,
+  previewQuality: 'half',
   hideAi: false,
   mcpEnabled: true,
   ytdlpCookiesBrowser: 'auto',
@@ -192,6 +195,10 @@ export function sanitizeSettings(raw: unknown): AppSettings {
     autosaveEnabled: typeof rec.autosaveEnabled === 'boolean' ? rec.autosaveEnabled : true,
     autosaveIntervalSec: Math.round(clampNum(rec.autosaveIntervalSec, 10, 300, 30)),
     wheelZoomSpeed: clampNum(rec.wheelZoomSpeed, 0.4, 2.5, 1),
+    previewQuality:
+      rec.previewQuality === 'full' || rec.previewQuality === 'quarter'
+        ? rec.previewQuality
+        : DEFAULT_SETTINGS.previewQuality,
     hideAi: typeof rec.hideAi === 'boolean' ? rec.hideAi : false,
     mcpEnabled: typeof rec.mcpEnabled === 'boolean' ? rec.mcpEnabled : true,
     ytdlpCookiesBrowser:

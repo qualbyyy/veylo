@@ -1,8 +1,10 @@
 import { computeEnvelopeAlpha } from '../core/effects';
 import { useDocumentStore } from '../core/store';
 import type { MediaAsset, TimlineDocument } from '../core/types';
+import type { PreviewQuality } from '../core/settings';
 import { isTauri, resolveMediaUrl } from '../platform/io';
-import { getActiveAudioClips, getActiveVisualClips } from './timelineMath';
+import { getActiveAudioClips, getActiveVisualClips, getUpcomingCrossfade, type ActiveClipLayer } from './timelineMath';
+import { attachVideoFrameSource } from './videoFrameSource';
 
 export interface MediaPoolEntry {
   assetId: string;
@@ -10,18 +12,35 @@ export interface MediaPoolEntry {
   element: HTMLVideoElement | HTMLAudioElement | HTMLImageElement;
   ready: boolean;
   error: string | null;
+  preparingProxy?: boolean;
 }
 
 const DIRECT_URL_RE = /^(blob:|data:|https?:\/\/|asset:\/\/)/i;
+const CROSSFADE_PREROLL_SEC = 2;
 
 function canUseDom(): boolean {
   return typeof document !== 'undefined' && typeof window !== 'undefined';
 }
 
 export class MediaPool {
+  private previewQuality: PreviewQuality = 'half';
   private entries = new Map<string, MediaPoolEntry>();
   private sourceByAsset = new Map<string, string>();
   private resolvedUrls = new Map<string, string>();
+  private frameListeners = new Set<(entry: MediaPoolEntry) => void>();
+
+  setPreviewQuality(quality: PreviewQuality): void {
+    if (this.previewQuality === quality) return;
+    this.previewQuality = quality;
+    for (const [id, entry] of this.entries) {
+      if (entry.kind === 'video') this.disposeAsset(id);
+    }
+  }
+
+  subscribeFrameChanges(listener: (entry: MediaPoolEntry) => void): () => void {
+    this.frameListeners.add(listener);
+    return () => { this.frameListeners.delete(listener); };
+  }
 
   private resolveSrc(sourcePath: string, onResolved: (url: string) => void): void {
     const trimmed = sourcePath.trim();
@@ -50,15 +69,15 @@ export class MediaPool {
     onResolved(trimmed);
   }
 
-  ensureAsset(asset: MediaAsset): MediaPoolEntry | null {
+  ensureAsset(asset: MediaAsset, mediaKey = asset.id): MediaPoolEntry | null {
     if (!canUseDom()) return null;
 
-    const existing = this.entries.get(asset.id);
-    if (existing && this.sourceByAsset.get(asset.id) === asset.sourcePath) {
+    const existing = this.entries.get(mediaKey);
+    if (existing && this.sourceByAsset.get(mediaKey) === asset.sourcePath) {
       return existing;
     }
     if (existing) {
-      this.disposeAsset(asset.id);
+      this.disposeAsset(mediaKey);
     }
 
     let element: HTMLVideoElement | HTMLAudioElement | HTMLImageElement;
@@ -66,6 +85,7 @@ export class MediaPool {
       const video = document.createElement('video');
       video.preload = 'auto';
       video.playsInline = true;
+      attachVideoFrameSource(video);
       element = video;
     } else if (asset.kind === 'audio') {
       const audio = document.createElement('audio');
@@ -84,25 +104,34 @@ export class MediaPool {
       ready: false,
       error: null,
     };
+    const notifyFrameChange = () => {
+      if (this.entries.get(mediaKey) !== entry) return;
+      for (const listener of this.frameListeners) listener(entry);
+    };
 
     if (asset.kind === 'image') {
       const img = element as HTMLImageElement;
       img.onload = () => {
         entry.ready = true;
         entry.error = null;
+        notifyFrameChange();
       };
       img.onerror = () => {
         entry.ready = false;
         entry.error = 'Не удалось загрузить изображение';
+        notifyFrameChange();
       };
     } else {
       const media = element as HTMLMediaElement;
       const markReady = () => {
         entry.ready = true;
         entry.error = null;
+        notifyFrameChange();
       };
+      media.addEventListener('loadedmetadata', notifyFrameChange);
       media.addEventListener('loadeddata', markReady);
       media.addEventListener('canplay', markReady);
+      media.addEventListener('seeked', notifyFrameChange);
       media.addEventListener('error', () => {
         const code = media.error?.code;
         const reason =
@@ -115,15 +144,16 @@ export class MediaPool {
                 : 'Не удалось открыть медиафайл';
         entry.ready = false;
         entry.error = reason;
+        notifyFrameChange();
         console.error('[MediaPool]', asset.name, { code, message: media.error?.message, src: media.src });
       });
     }
 
-    this.entries.set(asset.id, entry);
-    this.sourceByAsset.set(asset.id, asset.sourcePath);
+    this.entries.set(mediaKey, entry);
+    this.sourceByAsset.set(mediaKey, asset.sourcePath);
 
-    this.resolveSrc(asset.sourcePath, (url) => {
-      if (this.entries.get(asset.id) !== entry) return;
+    const loadSource = (sourcePath: string) => this.resolveSrc(sourcePath, (url) => {
+      if (this.entries.get(mediaKey) !== entry) return;
       const needsCors = /^https?:\/\//i.test(url);
       if (asset.kind === 'image') {
         const img = entry.element as HTMLImageElement;
@@ -141,6 +171,25 @@ export class MediaPool {
       }
     });
 
+    if (asset.kind === 'video' && isTauri() && this.previewQuality !== 'full' && !DIRECT_URL_RE.test(asset.sourcePath)) {
+      entry.preparingProxy = true;
+      const quality = this.previewQuality;
+      void import('@tauri-apps/api/core')
+        .then(({ invoke }) => invoke<string>('prepare_preview_proxy', { path: asset.sourcePath, quality }))
+        .catch((error) => {
+          console.warn('[MediaPool] Не удалось подготовить копию для предпросмотра:', error);
+          return asset.sourcePath;
+        })
+        .then((path) => {
+          if (this.entries.get(mediaKey) !== entry) return;
+          entry.preparingProxy = false;
+          notifyFrameChange();
+          loadSource(path);
+        });
+    } else {
+      loadSource(asset.sourcePath);
+    }
+
     return entry;
   }
 
@@ -152,12 +201,14 @@ export class MediaPool {
     doc: TimlineDocument,
     timeSec: number,
     playing: boolean,
-    playbackRate: number
+    playbackRate: number,
+    visualLayers: readonly ActiveClipLayer[] = getActiveVisualClips(doc, timeSec)
   ): void {
     if (!canUseDom()) return;
 
-    const visualLayers = getActiveVisualClips(doc, timeSec);
     const audioLayers = getActiveAudioClips(doc, timeSec);
+    const forwardPlaying = playing && playbackRate > 0;
+    const visualKeys = new Map<string, string>();
 
     const activeAssetState = new Map<
       string,
@@ -167,23 +218,29 @@ export class MediaPool {
         speed: number;
         audible: boolean;
         volume: number;
+        holdFrame?: boolean;
+        seekTolerance?: number;
       }
     >();
 
     for (const layer of visualLayers) {
       if (!layer.asset) continue;
+      const key = layer.mediaKey ?? layer.asset.id;
+      if (layer.mediaKey) visualKeys.set(layer.clip.id, key);
       const env = computeEnvelopeAlpha(
         Math.max(0, timeSec - layer.clip.startSec),
         layer.clip.durationSec,
         layer.clip.fade,
         layer.clip.transitionIn
       );
-      activeAssetState.set(layer.asset.id, {
+      activeAssetState.set(key, {
         asset: layer.asset,
         localTimeSec: layer.localTimeSec,
         speed: layer.clip.speed,
         audible: layer.isAudible,
         volume: layer.effectiveVolume * env,
+        holdFrame: layer.holdFrame,
+        seekTolerance: layer.holdFrame ? 0.5 / (layer.asset.fps || doc.sequence.fps) : undefined,
       });
     }
 
@@ -196,18 +253,33 @@ export class MediaPool {
         layer.clip.transitionIn
       );
       const effVol = layer.effectiveVolume * env;
-      const prev = activeAssetState.get(layer.asset.id);
+      const key = visualKeys.get(layer.clip.id) ?? layer.asset.id;
+      const prev = activeAssetState.get(key);
       if (prev) {
         prev.audible = prev.audible || layer.isAudible;
         prev.volume = Math.max(prev.volume, effVol);
       } else {
-        activeAssetState.set(layer.asset.id, {
+        activeAssetState.set(key, {
           asset: layer.asset,
           localTimeSec: layer.localTimeSec,
           speed: layer.clip.speed,
           audible: layer.isAudible,
           volume: effVol,
         });
+      }
+    }
+
+    if (playbackRate > 0) {
+      const upcoming = getUpcomingCrossfade(doc, timeSec, CROSSFADE_PREROLL_SEC * playbackRate);
+      const asset = upcoming && doc.assets.find(({ id }) => id === upcoming.clip.assetId);
+      if (upcoming && asset) {
+        const key = upcoming.mediaKey ?? asset.id;
+        if (!activeAssetState.has(key)) {
+          activeAssetState.set(key, {
+            asset, localTimeSec: upcoming.clip.sourceInSec, speed: upcoming.clip.speed,
+            audible: false, volume: 0, holdFrame: true,
+          });
+        }
       }
     }
 
@@ -222,13 +294,12 @@ export class MediaPool {
       }
     }
 
-    const driftThreshold = playing ? 0.25 : 0.04;
-    const forwardPlaying = playing && playbackRate > 0;
-
-    for (const info of activeAssetState.values()) {
-      const entry = this.ensureAsset(info.asset);
+    for (const [mediaKey, info] of activeAssetState) {
+      const entry = this.ensureAsset(info.asset, mediaKey);
       if (!entry || entry.kind === 'image') continue;
       const media = entry.element as HTMLMediaElement;
+      const advanceMedia = forwardPlaying && !info.holdFrame;
+      const driftThreshold = info.seekTolerance ?? (playing && !info.holdFrame ? 0.25 : 0.001);
       const targetTime = Math.max(
         0,
         Math.min(
@@ -237,8 +308,10 @@ export class MediaPool {
         )
       );
 
-      media.muted = !info.audible || !forwardPlaying;
-      media.volume = Math.max(0, Math.min(1, info.volume));
+      const muted = !info.audible || !advanceMedia;
+      if (media.muted !== muted) media.muted = muted;
+      const volume = Math.max(0, Math.min(1, info.volume));
+      if (media.volume !== volume) media.volume = volume;
       const targetRate = Math.max(0.25, Math.min(4, Math.abs(playbackRate * info.speed) || 1));
       if (Math.abs(media.playbackRate - targetRate) > 0.01) {
         try {
@@ -248,7 +321,8 @@ export class MediaPool {
         }
       }
 
-      if (media.readyState >= 1 && Math.abs(media.currentTime - targetTime) > driftThreshold) {
+      // Дожидаемся декодирования, затем seeked подтянет последнюю позицию курсора.
+      if (media.readyState >= 1 && !media.seeking && Math.abs(media.currentTime - targetTime) > driftThreshold) {
         try {
           media.currentTime = targetTime;
         } catch {
@@ -256,8 +330,8 @@ export class MediaPool {
         }
       }
 
-      if (forwardPlaying) {
-        if (media.paused && media.readyState >= 2) {
+      if (advanceMedia) {
+        if (media.paused && media.readyState >= 2 && !media.seeking) {
           void media.play().catch(() => {});
         }
       } else if (!media.paused) {
@@ -284,6 +358,7 @@ export class MediaPool {
       media.pause();
       media.removeAttribute('src');
       media.load();
+      media.remove();
     } else {
       (entry.element as HTMLImageElement).removeAttribute('src');
     }

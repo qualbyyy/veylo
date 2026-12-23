@@ -28,6 +28,16 @@ describe('TimlineDocument CRUD, Undo/Redo & .timline IO', () => {
     resetDocument({ name: 'Test Edit', empty: true });
   });
 
+  it('retimes the trimmed source range and preserves its position', () => {
+    const asset = addAsset({ name: 'clip.mp4', kind: 'video', sourcePath: '/clip.mp4', durationSec: 3 });
+    const clip = addClip({ assetId: asset.id, kind: 'video', startSec: 1, sourceInSec: 0.5, durationSec: 2 });
+
+    expect(updateClip(clip.id, { speed: 2 })).toMatchObject({ startSec: 1, sourceInSec: 0.5, durationSec: 1 });
+    expect(updateClip(clip.id, { speed: 0.5 })?.durationSec).toBe(4);
+    undoCommand();
+    expect(useDocumentStore.getState().doc.clips[0]).toMatchObject({ durationSec: 1, speed: 2 });
+  });
+
   it('supports tracks, assets, clips, split, trim, duplicate, markers and Undo/Redo', () => {
     const asset = addAsset({
       name: 'intro.mp4',

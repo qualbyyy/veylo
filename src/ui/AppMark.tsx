@@ -6,37 +6,10 @@ export function AppMark({
   title?: string;
 }) {
   return (
-    <svg
-      viewBox="0 0 64 64"
-      fill="none"
-      className={className}
-      role={title ? 'img' : undefined}
-      aria-label={title}
-      aria-hidden={title ? undefined : true}
-    >
-      <rect
-        x="4"
-        y="4"
-        width="56"
-        height="56"
-        rx="14"
-        fill="#18181b"
-        stroke="#3f3f46"
-        strokeWidth="2.5"
-      />
-      <rect x="14" y="18" width="22" height="8" rx="3" fill="#f4f4f6" />
-      <rect x="20" y="30" width="30" height="8" rx="3" fill="#a1a1aa" />
-      <rect x="14" y="42" width="16" height="6" rx="2.5" fill="#71717a" />
-      <line
-        x1="32"
-        y1="13"
-        x2="32"
-        y2="51"
-        stroke="#f4f4f5"
-        strokeWidth="2.5"
-        strokeLinecap="round"
-      />
-      <polygon points="28,12 36,12 32,17" fill="#f4f4f5" />
+    <svg viewBox="0 0 256 256" className={className} role={title ? 'img' : undefined} aria-label={title} aria-hidden={title ? undefined : true}>
+      <rect width="256" height="256" rx="60" fill="#171a24" />
+      <path d="M26 151C43 120 51 70 93 66c37-4 58 18 76 49-25-13-45-16-63-8-20 9-25 32-43 41-11 5-24 4-37 3Z" fill="#f3f4fa" />
+      <path d="M87 131c25 13 45 16 63 8 20-9 25-32 43-41 11-5 24-4 37-3-17 31-25 81-67 85-37 4-58-18-76-49Z" fill="#849bff" />
     </svg>
   );
 }

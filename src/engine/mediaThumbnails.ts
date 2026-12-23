@@ -1,5 +1,6 @@
 import type { MediaAsset } from '../core/types';
 import { resolveMediaUrl } from '../platform/io';
+import { attachVideoFrameSource } from './videoFrameSource';
 
 export interface AssetPreviewData {
   key: string;
@@ -248,6 +249,7 @@ async function captureVideoThumbnail(url: string, durationSec: number): Promise<
       video.pause();
       video.removeAttribute('src');
       video.load();
+      video.remove();
       resolve(result);
     };
 
@@ -291,6 +293,7 @@ async function captureVideoThumbnail(url: string, durationSec: number): Promise<
     };
     video.onseeked = drawFrame;
     video.onerror = () => finish(null);
+    attachVideoFrameSource(video);
     video.src = url;
     video.load();
   });

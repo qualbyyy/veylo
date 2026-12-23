@@ -1,3 +1,4 @@
+import { BrandWordmark } from './BrandWordmark';
 import { useEffect, useState, type ReactNode } from 'react';
 import { Monitor } from 'lucide-react';
 import { APP_CONFIG } from '../core/appConfig';
@@ -36,7 +37,7 @@ export function WebMobileGate({ children }: { children: ReactNode }) {
         <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-[20px] bg-ui-control">
           <AppMark className="h-8 w-8" />
         </div>
-        <h1 className="mt-4 text-[17px] font-semibold">{APP_CONFIG.name} для компьютера</h1>
+        <h1 className="mt-4 text-[17px] font-semibold"><BrandWordmark className="h-[12px]" /> для компьютера</h1>
         <p className="mt-2 text-[12.5px] leading-relaxed text-paper-muted">
           Откройте редактор на экране шириной не менее {WEB_MOBILE_MIN_WIDTH} px для полноценной работы с панелями.
         </p>

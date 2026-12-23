@@ -91,6 +91,7 @@ const EMPTY_CLIPS: readonly TimelineClip[] = [];
 const EMPTY_MARKERS: readonly TimelineMarker[] = [];
 const TRACK_HEADER_WIDTH = 176;
 const RULER_HEIGHT = 24;
+const TIMELINE_START_INSET = 12;
 
 function formatRulerTime(sec: number): string {
   const mins = Math.floor(sec / 60);
@@ -261,8 +262,9 @@ export function BottomPanelSlot({
       if (scroller && playbackEngine.getTransport().playing) {
         const viewLeft = scroller.scrollLeft;
         const viewRight = viewLeft + scroller.clientWidth;
-        if (x > viewRight - 48 || x < viewLeft) {
-          scroller.scrollLeft = Math.max(0, x - scroller.clientWidth * 0.25);
+        const scrollX = x + TIMELINE_START_INSET;
+        if (scrollX > viewRight - 48 || scrollX < viewLeft) {
+          scroller.scrollLeft = Math.max(0, scrollX - scroller.clientWidth * 0.25);
         }
       }
     };
@@ -282,7 +284,7 @@ export function BottomPanelSlot({
     pendingZoomAnchorRef.current = null;
     const scroller = lanesRef.current;
     if (!scroller) return;
-    scroller.scrollLeft = Math.max(0, pending.anchorTime * pxPerSec - pending.cursorX);
+    scroller.scrollLeft = Math.max(0, TIMELINE_START_INSET + pending.anchorTime * pxPerSec - pending.cursorX);
   }, [pxPerSec]);
 
   const rulerStepSec = pxPerSec >= 100 ? 1 : pxPerSec >= 45 ? 2 : 5;
@@ -298,7 +300,7 @@ export function BottomPanelSlot({
     const lanes = lanesRef.current;
     if (!lanes) return 0;
     const rect = lanes.getBoundingClientRect();
-    const x = clientX - rect.left + lanes.scrollLeft;
+    const x = clientX - rect.left + lanes.scrollLeft - TIMELINE_START_INSET;
     return Math.max(0, x / pxPerSecRef.current);
   };
 
@@ -1024,7 +1026,7 @@ export function BottomPanelSlot({
                 if (scroller && nextPxPerSec !== pxPerSec) {
                   const rect = scroller.getBoundingClientRect();
                   const cursorX = e.clientX - rect.left;
-                  const anchorTime = (scroller.scrollLeft + cursorX) / pxPerSec;
+                  const anchorTime = Math.max(0, (scroller.scrollLeft + cursorX - TIMELINE_START_INSET) / pxPerSec);
                   pendingZoomAnchorRef.current = { anchorTime, cursorX };
                 }
                 setTimelinePxPerSec(nextPxPerSec);
@@ -1039,7 +1041,7 @@ export function BottomPanelSlot({
             }}
             className={`timeline-scroll relative min-h-0 flex-1 overflow-auto select-none ${laneCursor}`}
           >
-            <div style={{ width: timelineWidthPx }} className="relative min-h-full">
+            <div style={{ width: timelineWidthPx, marginLeft: TIMELINE_START_INSET }} className="relative min-h-full">
               {/* Линейка времени */}
               <div
                 style={{ height: RULER_HEIGHT }}

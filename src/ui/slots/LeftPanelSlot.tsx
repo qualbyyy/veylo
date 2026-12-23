@@ -55,6 +55,11 @@ const EMPTY_TRACKS: readonly TimelineTrack[] = [];
 const EMPTY_CLIPS: readonly TimelineClip[] = [];
 const EMPTY_MARKERS: readonly TimelineMarker[] = [];
 
+function formatListTime(sec: number, fps: number): string {
+  const timecode = formatTimecode(sec, fps);
+  return timecode.slice(0, timecode.lastIndexOf(':')).replace(/^00:/, '');
+}
+
 type LeftTab = 'media' | 'search' | 'effects' | 'tracks';
 
 type TitlePreset = {
@@ -341,7 +346,7 @@ export function LeftPanelSlot({
                         </div>
                       )}
                       <span className="absolute bottom-0.5 right-0.5 rounded-full bg-black/75 px-1.5 py-[1px] text-[8.5px] font-semibold tabular-nums text-white">
-                        {formatTimecode(asset.durationSec, fps).slice(0, 5)}
+                        {formatListTime(asset.durationSec, fps)}
                       </span>
                     </div>
 
@@ -605,7 +610,7 @@ export function LeftPanelSlot({
                             <span className="truncate">{clip.name}</span>
                           </span>
                           <span className="shrink-0 font-mono text-[10px] tabular-nums text-paper-muted">
-                            {formatTimecode(clip.startSec, fps).slice(0, 5)}
+                            {formatListTime(clip.startSec, fps)}
                           </span>
                         </button>
                       ))
@@ -643,7 +648,7 @@ export function LeftPanelSlot({
                       />
                       <span className="truncate">{marker.label}</span>
                       <span className="ml-auto shrink-0 font-mono text-[10px] tabular-nums text-paper-muted">
-                        {formatTimecode(marker.timeSec, fps).slice(0, 5)}
+                        {formatListTime(marker.timeSec, fps)}
                       </span>
                     </button>
                     <HintTooltip title="Удалить маркер" side="top">

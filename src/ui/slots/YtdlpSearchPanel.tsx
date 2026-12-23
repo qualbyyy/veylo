@@ -347,7 +347,7 @@ export function YtdlpSearchPanel() {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-2 p-4 text-center text-[11.5px] text-paper-muted">
         <Search className="h-5 w-5 opacity-60" />
-        <p>Поиск и скачивание через yt-dlp работают в десктопном приложении Timline.</p>
+        <p>Поиск и скачивание через yt-dlp работают в десктопном приложении Veylo.</p>
       </div>
     );
   }

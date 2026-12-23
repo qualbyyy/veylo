@@ -11,11 +11,19 @@ export type TransitionType =
   | 'none'
   | 'crossfade'
   | 'dipBlack'
+  | 'dipWhite'
   | 'wipeLeft'
   | 'wipeRight'
+  | 'wipeUp'
+  | 'wipeDown'
+  | 'iris'
   | 'zoomIn'
+  | 'zoomOut'
   | 'slideLeft'
   | 'slideRight'
+  | 'slideUp'
+  | 'slideDown'
+  | 'spin'
   | 'blur';
 
 export type MotionEffect = 'none' | 'glitch' | 'shake' | 'rgbShift' | 'glow';
@@ -332,11 +340,19 @@ export const TRANSITION_OPTIONS: ReadonlyArray<{ value: TransitionType; label: s
   { value: 'none', label: 'Без перехода' },
   { value: 'crossfade', label: 'Плавный наплыв' },
   { value: 'dipBlack', label: 'Через чёрный' },
+  { value: 'dipWhite', label: 'Через вспышку' },
   { value: 'wipeLeft', label: 'Шторка влево' },
   { value: 'wipeRight', label: 'Шторка вправо' },
+  { value: 'wipeUp', label: 'Шторка вверх' },
+  { value: 'wipeDown', label: 'Шторка вниз' },
+  { value: 'iris', label: 'Диафрагма' },
   { value: 'zoomIn', label: 'Зум-переход' },
+  { value: 'zoomOut', label: 'Отдаление' },
   { value: 'slideLeft', label: 'Слайд влево' },
   { value: 'slideRight', label: 'Слайд вправо' },
+  { value: 'slideUp', label: 'Слайд вверх' },
+  { value: 'slideDown', label: 'Слайд вниз' },
+  { value: 'spin', label: 'Поворот' },
   { value: 'blur', label: 'Размытый переход' },
 ];
 
@@ -844,10 +860,22 @@ export function applyChromaKeyToImageData(
   }
 }
 
-/**
- * Вычисляет множитель огибающей (0..1) для фейдов и входного перехода
- * в локальной точке клипа `localSec` (0..durationSec).
- */
+export function getClipFadeTimings(
+  durationSec: number,
+  fade?: ClipFade | null,
+  transitionIn?: ClipTransition | null
+): { inSec: number; outSec: number; dipSec: number } {
+  return {
+    inSec: Math.min(durationSec, Math.max(
+      fade?.inSec ?? 0,
+      transitionIn?.type === 'crossfade' ? transitionIn.durationSec : 0
+    )),
+    outSec: Math.min(durationSec, fade?.outSec ?? 0),
+    dipSec: Math.min(durationSec, transitionIn?.type === 'dipBlack' ? transitionIn.durationSec : 0),
+  };
+}
+
+/** Вычисляет множитель огибающей (0..1) в локальной точке клипа. */
 export function computeEnvelopeAlpha(
   localSec: number,
   durationSec: number,
@@ -855,11 +883,7 @@ export function computeEnvelopeAlpha(
   transitionIn?: ClipTransition | null
 ): number {
   let alpha = 1;
-  const inSec = Math.max(
-    fade?.inSec ?? 0,
-    transitionIn && transitionIn.type === 'crossfade' ? transitionIn.durationSec : 0
-  );
-  const outSec = fade?.outSec ?? 0;
+  const { inSec, outSec, dipSec } = getClipFadeTimings(durationSec, fade, transitionIn);
 
   if (inSec > 0.001 && localSec < inSec) {
     alpha *= Math.max(0, Math.min(1, localSec / inSec));
@@ -867,8 +891,8 @@ export function computeEnvelopeAlpha(
   if (outSec > 0.001 && durationSec - localSec < outSec) {
     alpha *= Math.max(0, Math.min(1, (durationSec - localSec) / outSec));
   }
-  if (transitionIn && transitionIn.type === 'dipBlack' && transitionIn.durationSec > 0.001) {
-    const t = localSec / transitionIn.durationSec;
+  if (dipSec > 0.001) {
+    const t = localSec / dipSec;
     if (t < 1) {
       alpha *= Math.max(0, Math.min(1, t));
     }

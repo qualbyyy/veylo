@@ -4,6 +4,7 @@ use std::sync::Mutex;
 mod mcp_bridge;
 mod media;
 mod media_server;
+mod preview_proxy;
 mod ytdlp;
 
 #[derive(serde::Serialize)]
@@ -29,7 +30,7 @@ fn find_initial_launch_file() -> Option<PathBuf> {
         let candidate = PathBuf::from(&arg);
         if candidate.is_file() {
             if let Some(ext) = candidate.extension().and_then(|s| s.to_str()) {
-                if ext.eq_ignore_ascii_case("timline") {
+                if ext.eq_ignore_ascii_case("veylo") || ext.eq_ignore_ascii_case("timline") {
                     return Some(candidate);
                 }
             }
@@ -45,7 +46,7 @@ fn take_launch_file(state: tauri::State<'_, LaunchFileState>) -> Option<LaunchFi
     let name = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "project.timline".to_string());
+        .unwrap_or_else(|| "project.veylo".to_string());
     Some(LaunchFilePayload {
         name,
         path: path.to_string_lossy().into_owned(),
@@ -114,12 +115,14 @@ pub fn run() {
         .manage(LaunchFileState(Mutex::new(initial_file)))
         .manage(mcp_bridge::McpBridgeState::default())
         .manage(media::ExportManagerState::default())
+        .manage(preview_proxy::ProxyState::default())
         .manage(media_server::start_media_server().expect("failed to start local media server"))
         .manage(ytdlp::YtdlpManagerState::default())
         .invoke_handler(tauri::generate_handler![
             take_launch_file,
             mcp_bridge::mcp_bridge_reply,
             mcp_bridge::get_mcp_bridge_info,
+            preview_proxy::prepare_preview_proxy,
             media::check_media_toolchain,
             media::probe_media_file,
             media::export_timeline,

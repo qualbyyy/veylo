@@ -68,8 +68,8 @@ export function Slider({
   const activeValue = draftValue !== null ? draftValue : value;
   const clamped = Math.min(safeMax, Math.max(min, activeValue));
   const ratio = (clamped - min) / (safeMax - min);
-  const thumbCss = size === 'md' ? '1.25rem' : '0.875rem';
-  const thumbHalfCss = size === 'md' ? '0.625rem' : '0.4375rem';
+  const thumbCss = '0.875rem';
+  const thumbHalfCss = '0.4375rem';
 
   const resolvedTicks = useMemo(() => {
     if (ticks) return ticks;
@@ -127,9 +127,9 @@ export function Slider({
     onChangeEnd?.();
   };
 
-  const trackHeightClass = size === 'md' ? 'h-5' : 'h-3.5';
+  const trackHeightClass = 'h-3.5';
   const dotSizeClass = size === 'md' ? 'h-1 w-1' : 'h-0.5 w-0.5';
-  const fillWidth = `calc(${thumbCss} + ${ratio} * (100% - ${thumbCss}))`;
+  const fillWidth = `calc(${thumbHalfCss} + ${ratio} * (100% - ${thumbCss}))`;
   const thumbLeft = `calc(${thumbHalfCss} + ${ratio} * (100% - ${thumbCss}))`;
   const bubbleLabel = formatValue
     ? formatValue(clamped)
@@ -233,10 +233,10 @@ export function Slider({
     >
       <div
         ref={trackRef}
-        className={`relative w-full overflow-hidden rounded-full bg-[var(--bg-seg-track)] transition-colors ${trackHeightClass}`}
+        className={`relative w-full overflow-hidden rounded-full bg-[var(--m-secondary-container)] transition-colors ${trackHeightClass}`}
       >
         <div
-          className={`absolute inset-y-0 left-0 rounded-l-full rounded-r-[4px] ${
+          className={`absolute inset-y-0 left-0 rounded-full ${
             dragging
               ? 'bg-[var(--m-primary)]'
               : 'slider-fill-animated bg-[var(--m-primary)]/90 group-hover/slider:bg-[var(--m-primary)]'
@@ -274,9 +274,7 @@ export function Slider({
         </div>
       )}
       <div
-        className={`pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--m-primary)] ${
-          size === 'md' ? 'h-6 w-1' : 'h-[18px] w-[3.5px]'
-        } ${
+        className={`pointer-events-none absolute top-1/2 h-[26px] w-[5px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--m-primary)] shadow-[0_0_0_3px_var(--bg-shell)] ${
           dragging
             ? 'slider-thumb-base scale-y-110'
             : 'slider-thumb-animated group-hover/slider:scale-y-105'

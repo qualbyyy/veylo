@@ -1,15 +1,18 @@
 import { APP_CONFIG } from '../core/appConfig';
 import {
+  getClipFadeTimings,
   hasActiveEffects,
   normalizeChromaKey,
+  normalizeClipAnimations,
   normalizeClipEffects,
   normalizeTitleStyle,
+  type BlendMode,
   type ChromaKeySettings,
   type ClipEffects,
 } from '../core/effects';
 import type { MediaAsset, TimlineDocument, TimelineClip } from '../core/types';
 import { isTauri } from '../platform/io';
-import { getProjectDurationSec } from './timelineMath';
+import { getProjectDurationSec, getVisualRenderTracks } from './timelineMath';
 
 export interface MediaToolchainInfo {
   ffmpegAvailable: boolean;
@@ -54,11 +57,9 @@ function fmtNum(n: number): string {
 }
 
 function escapeDrawtext(text: string): string {
-  return text
-    .replace(/\\/g, '\\\\')
-    .replace(/:/g, '\\:')
-    .replace(/'/g, "\\'")
-    .replace(/\n/g, ' ');
+  // Escape once for drawtext's options and once for the filtergraph.
+  const option = text.replace(/[\r\n]+/g, ' ').replace(/[\\':]/g, '\\$&');
+  return `'${option.replace(/'/g, "'\\''")}'`;
 }
 
 function normalizeFfmpegColor(hex: string, fallback = '0x09090b'): string {
@@ -115,11 +116,20 @@ function buildFfmpegEffectFilters(effects?: ClipEffects | null): string {
   if (e.blurPx > 0.1) {
     filters.push(`gblur=sigma=${fmtNum(e.blurPx)}`);
   }
-  if (e.vignette > 0.5) {
-    const angle = (e.vignette / 100) * (Math.PI / 3);
-    filters.push(`vignette=angle=${fmtNum(angle)}`);
-  }
   return filters.length > 0 ? `,${filters.join(',')}` : '';
+}
+
+function applyVignette(filters: string[], input: string, id: string, strength: number): string {
+  if (strength <= 0.5) return input;
+  const angle = fmtNum((strength / 100) * (Math.PI / 3));
+  // vignette drops alpha. Keep the source mask for transparent images and titles.
+  filters.push(
+    `${input},split[${id}_color][${id}_alpha]`,
+    `[${id}_color]vignette=angle=${angle}[${id}_shaded]`,
+    `[${id}_alpha]alphaextract[${id}_mask]`,
+    `[${id}_shaded][${id}_mask]alphamerge[${id}]`
+  );
+  return `[${id}]format=rgba`;
 }
 
 function buildFfmpegAtempoChain(speed: number): string {
@@ -140,25 +150,257 @@ function buildFfmpegAtempoChain(speed: number): string {
   return stages.length > 0 ? `,${stages.join(',')}` : '';
 }
 
-function buildVideoFadeChain(clip: TimelineClip): string {
+function buildFadeChain(clip: TimelineClip, kind: 'video' | 'audio'): string {
   const parts: string[] = [];
-  const inSec = Math.max(
-    clip.fade?.inSec ?? 0,
-    clip.transitionIn &&
-      (clip.transitionIn.type === 'crossfade' || clip.transitionIn.type === 'dipBlack')
-      ? clip.transitionIn.durationSec
-      : 0
-  );
-  const outSec = clip.fade?.outSec ?? 0;
-  if (inSec > 0.01) {
-    parts.push(`fade=t=in:st=0:d=${fmtNum(Math.min(inSec, clip.durationSec))}:alpha=1`);
+  const { inSec, outSec, dipSec } = getClipFadeTimings(clip.durationSec, clip.fade, clip.transitionIn);
+  const filter = kind === 'audio' ? 'afade' : 'fade';
+  const alpha = kind === 'audio' ? '' : ':alpha=1';
+  for (const duration of [inSec, dipSec]) {
+    if (duration > 0.001) parts.push(`${filter}=t=in:st=0:d=${fmtNum(duration)}${alpha}`);
   }
-  if (outSec > 0.01) {
-    const clampedOut = Math.min(outSec, clip.durationSec);
-    const outStart = Math.max(0, clip.durationSec - clampedOut);
-    parts.push(`fade=t=out:st=${fmtNum(outStart)}:d=${fmtNum(clampedOut)}:alpha=1`);
+  if (outSec > 0.001) {
+    parts.push(`${filter}=t=out:st=${fmtNum(clip.durationSec - outSec)}:d=${fmtNum(outSec)}${alpha}`);
   }
   return parts.length > 0 ? `,${parts.join(',')}` : '';
+}
+
+const FFMPEG_BLEND_MODES = {
+  normal: null,
+  multiply: 'multiply',
+  screen: 'screen',
+  overlay: 'overlay',
+  'soft-light': 'softlight',
+  darken: 'darken',
+  lighten: 'lighten',
+} satisfies Record<BlendMode, string | null>;
+
+function buildVideoMotion(clip: TimelineClip, start: number, width: number, height: number) {
+  const anim = normalizeClipAnimations(clip.animations);
+  const inProgress = `clip(t/${fmtNum(anim.inSec)},0,1)`;
+  const outProgress = `clip((${fmtNum(clip.durationSec)}-t)/${fmtNum(anim.outSec)},0,1)`;
+  const inRemaining = `(1-${inProgress})^3`;
+  const outRemaining = `(1-${outProgress})^3`;
+  const x: string[] = [];
+  const y: string[] = [];
+  const scale: string[] = [];
+  const rotation: string[] = [];
+  const alpha: string[] = [];
+  const blur: { sigma: number; duration: number }[] = [];
+  const inSlides = {
+    slideUp: [0, 0.28], slideDown: [0, -0.28], slideLeft: [-0.32, 0], slideRight: [0.32, 0],
+  };
+  const outSlides = {
+    slideUpOut: [0, -0.28], slideDownOut: [0, 0.28], slideLeftOut: [-0.32, 0], slideRightOut: [0.32, 0],
+  };
+  const addSlide = ([dx, dy]: number[], remaining: string) => {
+    if (dx) x.push(`${fmtNum(dx * width)}*${remaining}`);
+    if (dy) y.push(`${fmtNum(dy * height)}*${remaining}`);
+  };
+
+  switch (anim.inType) {
+    case 'fadeIn':
+      alpha.push(`(1-${inRemaining})`);
+      break;
+    case 'popZoom':
+      scale.push(`max(0.05,1+2.70158*(${inProgress}-1)^3+1.70158*(${inProgress}-1)^2)`);
+      alpha.push(`min(1,${inProgress}*2.4)`);
+      break;
+    case 'blurIn':
+      scale.push(`(1+0.08*${inRemaining})`);
+      alpha.push(`(1-${inRemaining})`);
+      blur.push({ sigma: 14, duration: anim.inSec });
+      break;
+    case 'slideUp':
+    case 'slideDown':
+    case 'slideLeft':
+    case 'slideRight':
+      addSlide(inSlides[anim.inType], inRemaining);
+      alpha.push(`min(1,${inProgress}*1.8)`);
+      break;
+  }
+
+  if (anim.outType !== 'none') alpha.push(`(1-${outRemaining})`);
+  switch (anim.outType) {
+    case 'shrinkOut':
+      scale.push(`max(0.05,1-${outRemaining})`);
+      break;
+    case 'slideUpOut':
+    case 'slideDownOut':
+    case 'slideLeftOut':
+    case 'slideRightOut':
+      addSlide(outSlides[anim.outType], outRemaining);
+      break;
+  }
+
+  if (clip.durationSec > 0.05) {
+    const progress = `clip(t/${fmtNum(clip.durationSec)},0,1)`;
+    switch (anim.loopType) {
+      case 'kenBurnsIn':
+        scale.push(`(1+0.14*${progress})`);
+        break;
+      case 'kenBurnsOut':
+        scale.push(`(1.14-0.14*${progress})`);
+        break;
+      case 'breathe':
+        scale.push('(1+sin(t*2.2)*0.035)');
+        break;
+      case 'handheld':
+        x.push(`${width}*(sin(t*2.7)*0.008+sin(t*5.1)*0.0035)`);
+        y.push(`${height}*cos(t*2.3)*0.007`);
+        rotation.push('sin(t*1.9)*0.9');
+        break;
+    }
+  }
+
+  let wipe: { mask: string; durationSec: number } | null = null;
+  let flashDurationSec = 0;
+  const transition = clip.transitionIn;
+  if (transition && transition.durationSec > 0.001) {
+    const progress = `clip(t/${fmtNum(transition.durationSec)},0,1)`;
+    const remaining = `(1-${progress})^3`;
+    switch (transition.type) {
+      case 'dipWhite':
+        flashDurationSec = Math.min(clip.durationSec, transition.durationSec);
+        break;
+      case 'wipeLeft':
+        wipe = { mask: `gte(X,W*(1-${progress}))`, durationSec: transition.durationSec };
+        break;
+      case 'wipeRight':
+        wipe = { mask: `lt(X,W*${progress})`, durationSec: transition.durationSec };
+        break;
+      case 'wipeUp':
+        wipe = { mask: `gte(Y,H*(1-${progress}))`, durationSec: transition.durationSec };
+        break;
+      case 'wipeDown':
+        wipe = { mask: `lt(Y,H*${progress})`, durationSec: transition.durationSec };
+        break;
+      case 'iris':
+        wipe = {
+          mask: `lte(hypot(X-W/2,Y-H/2),hypot(W,H)/2*${progress})`,
+          durationSec: transition.durationSec,
+        };
+        break;
+      case 'slideLeft':
+        x.push(`${width}*${remaining}`);
+        break;
+      case 'slideRight':
+        x.push(`(-${width})*${remaining}`);
+        break;
+      case 'slideUp':
+        y.push(`${height}*${remaining}`);
+        break;
+      case 'slideDown':
+        y.push(`(-${height})*${remaining}`);
+        break;
+      case 'zoomIn':
+        scale.push(`(1+0.35*${remaining})`);
+        break;
+      case 'zoomOut':
+        scale.push(`(1-0.35*${remaining})`);
+        break;
+      case 'spin':
+        rotation.push(`(-180)*${remaining}`);
+        scale.push(`max(0.15,1-0.6*${remaining})`);
+        break;
+      case 'blur':
+        blur.push({ sigma: 18, duration: transition.durationSec });
+        break;
+    }
+  }
+
+  const time = `(t+${fmtNum(start)})`;
+  switch (clip.effects?.motionEffect) {
+    case 'shake':
+      x.push(`${width}*sin(${time}*36)*0.012`);
+      y.push(`${height}*cos(${time}*29)*0.01`);
+      rotation.push(`sin(${time}*22)*1.4`);
+      break;
+    case 'glitch':
+      x.push(`${width}*max(0,sin(${time}*19.7)*sin(${time}*41.3)-0.45)*0.04`);
+      break;
+  }
+  return { x, y, scale, rotation, alpha, blur, wipe, flashDurationSec };
+}
+
+function filterAlpha(expr: string): string {
+  // geq uses T, while the time expressions in scale, rotate and overlay use t.
+  return `format=gbrap,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*(${expr.replace(/\bt\b/g, 'T')})':i=nearest`;
+}
+
+function buildDrawtext(clip: TimelineClip, height: number, scale: number, x = 0, y = 0): string {
+  const style = normalizeTitleStyle(clip.titleStyle);
+  const text = escapeDrawtext((clip.text ?? clip.name).trim() || 'Титр');
+  const fontSize = Math.max(18, Math.round(height * (style.fontSizePct / 100) * scale));
+  const fontColor = normalizeFfmpegColor(style.color, '0xf8fafc');
+  const box = style.backgroundOpacity > 0.01
+    ? `:box=1:boxcolor=${normalizeFfmpegColor(style.backgroundColor)}@${fmtNum(style.backgroundOpacity)}:boxborderw=${Math.round(fontSize * 0.3)}`
+    : '';
+  const outline = style.outlineWidth > 0.1
+    ? `:borderw=${Math.round(style.outlineWidth)}:bordercolor=${normalizeFfmpegColor(style.outlineColor, '0x000000')}`
+    : '';
+  const shadow = style.shadow ? ':shadowcolor=0x000000@0.65:shadowx=0:shadowy=2' : '';
+  // Fontconfig supplies a fallback if the app's bundled webfonts aren't installed.
+  return `drawtext=font='${style.fontFamily}':text=${text}:expansion=none:fontcolor=${fontColor}:fontsize=${fontSize}${box}${outline}${shadow}:x=(w-text_w)/2+(${fmtNum(x)}):y=(h-text_h)/2+(${fmtNum(y)})`;
+}
+
+function compositeBlend(
+  filters: string[], base: string, layer: string, out: string, mode: string, enable: string
+): void {
+  const original = `${out}_base`;
+  const backdrop = `${out}_backdrop`;
+  const foreground = `${out}_foreground`;
+  const mask = `${out}_mask`;
+  const blended = `${out}_blend`;
+  const keyed = `${out}_keyed`;
+  // Blend in RGB with the backdrop first (overlay and soft light aren't commutative).
+  // Reapply the layer's own alpha before compositing the blended colors over the backdrop.
+  filters.push(
+    `${base}format=gbrp,split[${original}][${backdrop}]`,
+    `${layer}format=gbrap,split[${foreground}][${mask}_rgba]`,
+    `[${mask}_rgba]alphaextract[${mask}]`,
+    `[${backdrop}][${foreground}]blend=all_mode=${mode}:enable='${enable}':eof_action=pass[${blended}]`,
+    `[${blended}][${mask}]alphamerge=shortest=0:eof_action=pass[${keyed}]`,
+    `[${original}][${keyed}]overlay=0:0:format=rgb:enable='${enable}':eof_action=pass[${out}]`
+  );
+}
+
+function finishVideoLayer(
+  filters: string[], layer: string, id: string, width: number,
+  motion: ReturnType<typeof buildVideoMotion>, effect: ClipEffects['motionEffect']
+): string {
+  if (motion.blur.length) {
+    const blurred = `${id}_blur`;
+    const commands = motion.blur.map(({ sigma, duration }, index) => {
+      const target = `gblur@${id}_${index}`;
+      const end = fmtNum(duration);
+      const value = `${sigma}*(1-TI)^3`;
+      return `sendcmd=c='0-${end} [expr] ${target} sigma ${value},[expr] ${target} sigmaV ${value}',${target}=sigma=${sigma}:enable='lt(t,${end})'`;
+    });
+    filters.push(`${layer}format=gbrap,premultiply=inplace=1,${commands.join(',')},unpremultiply=inplace=1[${blurred}]`);
+    layer = `[${blurred}]`;
+  }
+  if (effect === 'glow') {
+    const glow = `${id}_glow`;
+    filters.push(
+      `${layer}split[${glow}_original][${glow}_source]`,
+      `[${glow}_source]format=gbrap,premultiply=inplace=1,gblur=sigma=12,unpremultiply=inplace=1,format=rgba,colorchannelmixer=aa=0.45[${glow}_halo]`,
+      `[${glow}_halo][${glow}_original]overlay=0:0:format=rgb[${glow}]`
+    );
+    layer = `[${glow}]`;
+  }
+  if (effect === 'rgbShift' || effect === 'glitch') {
+    const shift = Math.round(effect === 'glitch' ? Math.max(4, width * 0.008) : Math.max(2, width * 0.004));
+    const shifted = `${id}_shift`;
+    filters.push(`${layer}format=gbrap,rgbashift=rh=-${shift}:bh=${shift}[${shifted}]`);
+    layer = `[${shifted}]`;
+  }
+  if (motion.wipe) {
+    const wiped = `${id}_wipe`;
+    // The mask is in canvas coordinates, independent of the clip's size and position.
+    filters.push(`${layer}${filterAlpha(motion.wipe.mask)}:enable='lt(t,${fmtNum(motion.wipe.durationSec)})'[${wiped}]`);
+    layer = `[${wiped}]`;
+  }
+  return layer;
 }
 
 /**
@@ -218,132 +460,146 @@ export function buildFfmpegRenderPlan(
     return idx;
   };
 
-  // Визуальные клипы в порядке композитинга (снизу вверх: обратный порядок tracks)
-  const visualClips: TimelineClip[] = [];
-  for (let i = doc.tracks.length - 1; i >= 0; i -= 1) {
-    const track = doc.tracks[i];
-    if (track.hidden) continue;
-    for (const clip of doc.clips) {
-      if (clip.trackId !== track.id || clip.disabled) continue;
-      if (clip.kind === 'audio') continue;
-      visualClips.push(clip);
-    }
-  }
+  const visualTracks = getVisualRenderTracks(doc);
+  const visualClips = [...doc.tracks].reverse()
+    .flatMap((track) => track.hidden ? [] : visualTracks.get(track.id) ?? []);
 
   const filterParts: string[] = [];
   let currentVideoLabel = '[0:v]';
   let stageIdx = 0;
 
-  for (const clip of visualClips) {
+  for (const { clip, tailSec } of visualClips) {
     const start = Math.max(0, clip.startSec);
-    const end = start + Math.max(0.05, clip.durationSec);
-    const enableExpr = `between(t,${fmtNum(start)},${fmtNum(end)})`;
+    const displayDuration = Math.max(0.05, clip.durationSec) + tailSec;
+    const end = start + displayDuration;
+    const eof = tailSec > 0 ? 'repeat' : 'pass';
+    const enable = `between(t,${fmtNum(start)},${fmtNum(end)})`;
     const opacity = Math.max(0, Math.min(1, clip.transform.opacity));
-
-    if (clip.kind === 'color') {
-      const colLabel = `c_${stageIdx}`;
-      const outLabel = `v_${stageIdx}`;
-      stageIdx += 1;
-      const col = normalizeFfmpegColor(clip.color, '0x1e293b');
-      const fxChain = buildFfmpegEffectFilters(clip.effects);
-      const fadeChain = buildVideoFadeChain(clip);
-      const alphaExpr =
-        opacity < 0.999 || fadeChain
-          ? `,format=rgba${opacity < 0.999 ? `,colorchannelmixer=aa=${fmtNum(opacity)}` : ''}${fadeChain}`
-          : '';
-      filterParts.push(
-        `color=c=${col}:s=${width}x${height}:r=${fmtNum(fps)}:d=${fmtNum(clip.durationSec)}${fxChain}${alphaExpr},setpts=PTS+${fmtNum(start)}/TB[${colLabel}]`
-      );
-      filterParts.push(
-        `${currentVideoLabel}[${colLabel}]overlay=0:0:enable='${enableExpr}':eof_action=pass[${outLabel}]`
-      );
-      currentVideoLabel = `[${outLabel}]`;
-      continue;
-    }
-
-    if (clip.kind === 'title') {
-      const outLabel = `v_${stageIdx}`;
-      stageIdx += 1;
-      const style = normalizeTitleStyle(clip.titleStyle);
-      const text = escapeDrawtext((clip.text ?? clip.name).trim() || 'Title');
-      const fontSize = Math.max(18, Math.round(height * (style.fontSizePct / 100) * clip.transform.scale));
-      const xExpr = `(w-text_w)/2+${Math.round(clip.transform.x)}`;
-      const yExpr = `(h-text_h)/2+${Math.round(clip.transform.y)}`;
-      const fontColor = `${normalizeFfmpegColor(style.color, '0xf8fafc')}@${fmtNum(opacity)}`;
-      const boxParts =
-        style.backgroundOpacity > 0.01
-          ? `:box=1:boxcolor=${normalizeFfmpegColor(style.backgroundColor, '0x09090b')}@${fmtNum(style.backgroundOpacity * opacity)}:boxborderw=${Math.round(fontSize * 0.3)}`
-          : ':box=0';
-      const outlineParts =
-        style.outlineWidth > 0.1
-          ? `:borderw=${fmtNum(style.outlineWidth)}:bordercolor=${normalizeFfmpegColor(style.outlineColor, '0x000000')}`
-          : '';
-      const shadowParts = style.shadow ? ':shadowcolor=0x000000@0.65:shadowx=0:shadowy=2' : '';
-      filterParts.push(
-        `${currentVideoLabel}drawtext=text='${text}':fontcolor=${fontColor}:fontsize=${fontSize}${boxParts}${outlineParts}${shadowParts}:x=${xExpr}:y=${yExpr}:enable='${enableExpr}'[${outLabel}]`
-      );
-      currentVideoLabel = `[${outLabel}]`;
-      continue;
-    }
-
-    const asset = clip.assetId ? assetsById.get(clip.assetId) : undefined;
-    if (!asset) continue;
-    const inputIdx = ensureMediaInput(asset);
-    if (inputIdx === null) continue;
-
-    const clipLabel = `m_${stageIdx}`;
-    const outLabel = `v_${stageIdx}`;
-    stageIdx += 1;
-
-    const scaledW = Math.max(2, Math.round(width * clip.transform.scale));
-    const scaledH = Math.max(2, Math.round(height * clip.transform.scale));
-    const srcStart = Math.max(0, clip.sourceInSec);
-    const srcEnd = srcStart + clip.durationSec * clip.speed;
-    const speedFactor = 1 / Math.max(0.25, Math.min(4, clip.speed));
+    const id = `v_${stageIdx++}`;
+    const source = `${id}_source`;
+    const motion = buildVideoMotion(clip, start, width, height);
+    const effect = normalizeClipEffects(clip.effects);
+    const blendMode = FFMPEG_BLEND_MODES[effect.blendMode];
+    const needsCanvas = blendMode || motion.wipe || motion.blur.length
+      || effect.motionEffect === 'glow' || effect.motionEffect === 'rgbShift' || effect.motionEffect === 'glitch';
+    const animated = motion.x.length || motion.y.length || motion.scale.length
+      || motion.rotation.length || motion.alpha.length || motion.blur.length || motion.wipe;
     const fxChain = buildFfmpegEffectFilters(clip.effects);
-    const ckChain = buildFfmpegChromaKeyFilter(clip.chromaKey);
-    const flipChain = `${clip.flipX ? ',hflip' : ''}${clip.flipY ? ',vflip' : ''}`;
-    const rotChain =
-      Math.abs(clip.transform.rotationDeg) > 0.01
-        ? `,rotate=${fmtNum((clip.transform.rotationDeg * Math.PI) / 180)}:c=none:ow=rotw(iw):oh=roth(ih)`
-        : '';
-    const alphaChain = opacity < 0.999 ? `,colorchannelmixer=aa=${fmtNum(opacity)}` : '';
-    const fadeChain = buildVideoFadeChain(clip);
-    const xPos = Math.round((width - scaledW) / 2 + clip.transform.x);
-    const yPos = Math.round((height - scaledH) / 2 + clip.transform.y);
+    const fadeChain = buildFadeChain(clip, 'video');
+    const { x, y, scale, rotationDeg } = clip.transform;
 
-    if (clip.blurFill && !clip.chromaKey?.enabled) {
-      const bgLabel = `bf_${stageIdx}`;
-      const fgOut = `bfo_${stageIdx}`;
-      if (asset.kind === 'image') {
-        filterParts.push(
-          `[${inputIdx}:v]trim=duration=${fmtNum(clip.durationSec)},scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},gblur=sigma=22,setpts=PTS+${fmtNum(start)}/TB[${bgLabel}]`
-        );
-      } else {
-        filterParts.push(
-          `[${inputIdx}:v]trim=start=${fmtNum(srcStart)}:end=${fmtNum(srcEnd)},setpts=(PTS-STARTPTS)*${fmtNum(speedFactor)},scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},gblur=sigma=22,setpts=PTS+${fmtNum(start)}/TB[${bgLabel}]`
-        );
-      }
-      filterParts.push(
-        `${currentVideoLabel}[${bgLabel}]overlay=0:0:enable='${enableExpr}':eof_action=pass[${fgOut}]`
-      );
-      currentVideoLabel = `[${fgOut}]`;
+    if (clip.kind === 'title' && !needsCanvas && !animated && !fxChain && !fadeChain && effect.vignette <= 0.5
+      && opacity >= 0.999 && Math.abs(rotationDeg) <= 0.01 && !clip.flipX && !clip.flipY) {
+      filterParts.push(`${currentVideoLabel}${buildDrawtext(clip, height, scale, x, y)}:enable='${enable}'[${id}]`);
+      currentVideoLabel = `[${id}]`;
+      continue;
     }
 
-    if (asset.kind === 'image') {
+    const scaledW = Math.max(2, Math.round(width * scale));
+    const scaledH = Math.max(2, Math.round(height * scale));
+    const canvas = `s=${width}x${height}:r=${fmtNum(fps)}:d=${fmtNum(displayDuration)}`;
+    let sourceChain: string;
+    let ckChain = '';
+    if (clip.kind === 'color') {
+      sourceChain = `color=c=${normalizeFfmpegColor(clip.color, '0x1e293b')}:${canvas}`;
+      if (scaledW !== width || scaledH !== height) sourceChain += `,scale=${scaledW}:${scaledH}`;
+    } else if (clip.kind === 'title') {
+      sourceChain = `color=c=black@0:${canvas},format=rgba,${buildDrawtext(clip, height, scale)}`;
+    } else {
+      const asset = clip.assetId ? assetsById.get(clip.assetId) : undefined;
+      if (!asset) continue;
+      const inputIdx = ensureMediaInput(asset);
+      if (inputIdx === null) continue;
+
+      const srcStart = Math.max(0, clip.sourceInSec);
+      const srcEnd = srcStart + displayDuration * clip.speed;
+      const speedFactor = 1 / Math.max(0.25, Math.min(4, clip.speed));
+      const trim = asset.kind === 'image'
+        ? `trim=duration=${fmtNum(displayDuration)},setpts=PTS-STARTPTS`
+        : `trim=start=${fmtNum(srcStart)}:end=${fmtNum(srcEnd)},setpts=(PTS-STARTPTS)*${fmtNum(speedFactor)}`;
+      const rate = animated ? `,fps=${fmtNum(fps)}` : '';
+      if (clip.blurFill && !clip.chromaKey?.enabled) {
+        const bgLabel = `${id}_bg`;
+        const backdrop = `${id}_backdrop`;
+        filterParts.push(
+          `[${inputIdx}:v]${trim},scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},gblur=sigma=22,settb=AVTB,setpts=PTS+${fmtNum(start)}/TB[${bgLabel}]`,
+          `${currentVideoLabel}[${bgLabel}]overlay=0:0:enable='${enable}':eof_action=${eof}[${backdrop}]`
+        );
+        currentVideoLabel = `[${backdrop}]`;
+      }
+      sourceChain = `[${inputIdx}:v]${trim}${rate},scale=${scaledW}:${scaledH}:force_original_aspect_ratio=decrease`;
+      ckChain = buildFfmpegChromaKeyFilter(clip.chromaKey);
+    }
+
+    const flip = `${clip.flipX ? ',hflip' : ''}${clip.flipY ? ',vflip' : ''}`;
+    const angle = fmtNum((rotationDeg * Math.PI) / 180);
+    const dynamicRotation = motion.rotation.length
+      ? `,rotate='(${[fmtNum(rotationDeg), ...motion.rotation].join('+')})*PI/180':c=none:ow='ceil(hypot(iw,ih))':oh='ceil(hypot(iw,ih))'`
+      : '';
+    const staticRotation = Math.abs(rotationDeg) > 0.01
+      ? `,rotate=${angle}:c=none:ow='ceil(rotw(${angle}))':oh='ceil(roth(${angle}))'`
+      : '';
+    const zoom = motion.scale.length
+      ? `,scale=w='max(2,round(iw*${motion.scale.join('*')}))':h='max(2,round(ih*${motion.scale.join('*')}))':eval=frame`
+      : '';
+    const alpha = opacity < 0.999 ? `,colorchannelmixer=aa=${fmtNum(opacity)}` : '';
+    const animAlpha = motion.alpha.length ? `,${filterAlpha(motion.alpha.join('*'))}` : '';
+    const graded = applyVignette(filterParts, `${sourceChain}${flip}${fxChain},format=rgba`, `${id}_vignette`, effect.vignette);
+    const rotAndScale = motion.rotation.length > 0 && motion.scale.length > 0;
+    let chain: string;
+    if (rotAndScale) {
+      // Scale onto a fixed-size transparent canvas before rotate to avoid FFmpeg's rotate -> scale=eval=frame ghosting.
+      const diag = Math.ceil(Math.hypot(scaledW, scaledH) * 1.15);
+      const evenDiag = diag % 2 === 0 ? diag : diag + 1;
+      const rotExpr = `(${[fmtNum(rotationDeg), ...motion.rotation].join('+')})*PI/180`;
       filterParts.push(
-        `[${inputIdx}:v]trim=duration=${fmtNum(clip.durationSec)},scale=${scaledW}:${scaledH}:force_original_aspect_ratio=decrease${flipChain}${fxChain},format=rgba${ckChain}${rotChain}${alphaChain}${fadeChain},setpts=PTS+${fmtNum(start)}/TB[${clipLabel}]`
+        `${graded}${ckChain}${alpha}${fadeChain}${animAlpha}${zoom}[${id}_scaled]`,
+        `color=c=black@0:s=${evenDiag}x${evenDiag}:r=${fmtNum(fps)}:d=${fmtNum(displayDuration)},format=rgba[${id}_rotbg]`
       );
+      chain = `[${id}_rotbg][${id}_scaled]overlay=x='(W-w)/2':y='(H-h)/2':format=rgb,rotate='${rotExpr}':c=none,setsar=1`;
+    } else {
+      chain = `${graded}${ckChain}${alpha}${fadeChain}${animAlpha}${dynamicRotation || staticRotation}${zoom},setsar=1`;
+    }
+    const position = (center: string, offset: number, movement: string[]) => {
+      const time = needsCanvas ? 't' : `(t-${fmtNum(start)})`;
+      return [center, fmtNum(offset), ...movement].join('+').replace(/\bt\b/g, time);
+    };
+    const xy = `x='${position('(W-w)/2', x, motion.x)}':y='${position('(H-h)/2', y, motion.y)}'`;
+
+    if (needsCanvas) {
+      const placed = `${id}_placed`;
+      filterParts.push(
+        `${chain}[${source}]`,
+        `color=c=black@0:${canvas},format=rgba[${id}_canvas]`,
+        `[${id}_canvas][${source}]overlay=${xy}:format=rgb:eof_action=${eof}[${placed}]`
+      );
+      const layer = finishVideoLayer(filterParts, `[${placed}]`, id, width, motion, effect.motionEffect);
+      const timed = `${id}_timed`;
+      filterParts.push(`${layer}settb=AVTB,setpts=PTS+${fmtNum(start)}/TB[${timed}]`);
+      if (blendMode) {
+        compositeBlend(filterParts, currentVideoLabel, `[${timed}]`, id, blendMode, enable);
+      } else {
+        filterParts.push(`${currentVideoLabel}[${timed}]overlay=0:0:format=rgb:enable='${enable}':eof_action=pass[${id}]`);
+      }
     } else {
       filterParts.push(
-        `[${inputIdx}:v]trim=start=${fmtNum(srcStart)}:end=${fmtNum(srcEnd)},setpts=(PTS-STARTPTS)*${fmtNum(speedFactor)},scale=${scaledW}:${scaledH}:force_original_aspect_ratio=decrease${flipChain}${fxChain},format=rgba${ckChain}${rotChain}${alphaChain}${fadeChain},setpts=PTS+${fmtNum(start)}/TB[${clipLabel}]`
+        `${chain},settb=AVTB,setpts=PTS+${fmtNum(start)}/TB[${source}]`,
+        `${currentVideoLabel}[${source}]overlay=${xy}:enable='${enable}':eof_action=${eof}[${id}]`
       );
     }
+    currentVideoLabel = `[${id}]`;
 
-    filterParts.push(
-      `${currentVideoLabel}[${clipLabel}]overlay=${xPos}:${yPos}:enable='${enableExpr}':eof_action=pass[${outLabel}]`
-    );
-    currentVideoLabel = `[${outLabel}]`;
+    if (motion.flashDurationSec > 0.001) {
+      const flashLabel = `${id}_flash`;
+      const flashedOut = `${id}_flashed`;
+      const flashD = fmtNum(motion.flashDurationSec);
+      const flashEnd = fmtNum(start + motion.flashDurationSec);
+      filterParts.push(
+        `color=c=white:s=${width}x${height}:r=${fmtNum(fps)}:d=${flashD},format=rgba,fade=t=out:st=0:d=${flashD}:alpha=1,settb=AVTB,setpts=PTS+${fmtNum(start)}/TB[${flashLabel}]`,
+        `${currentVideoLabel}[${flashLabel}]overlay=0:0:enable='between(t,${fmtNum(start)},${flashEnd})':eof_action=pass[${flashedOut}]`
+      );
+      currentVideoLabel = `[${flashedOut}]`;
+    }
   }
 
   // Финальный формат видео
@@ -375,25 +631,7 @@ export function buildFfmpegRenderPlan(
     audioIdx += 1;
 
     const atempoChain = buildFfmpegAtempoChain(clip.speed);
-    const audioFadeParts: string[] = [];
-    const fadeIn = Math.max(
-      clip.fade?.inSec ?? 0,
-      clip.transitionIn &&
-        (clip.transitionIn.type === 'crossfade' || clip.transitionIn.type === 'dipBlack')
-        ? clip.transitionIn.durationSec
-        : 0
-    );
-    const fadeOut = clip.fade?.outSec ?? 0;
-    if (fadeIn > 0.01) {
-      audioFadeParts.push(`afade=t=in:st=0:d=${fmtNum(Math.min(fadeIn, clip.durationSec))}`);
-    }
-    if (fadeOut > 0.01) {
-      const clampedOut = Math.min(fadeOut, clip.durationSec);
-      audioFadeParts.push(
-        `afade=t=out:st=${fmtNum(Math.max(0, clip.durationSec - clampedOut))}:d=${fmtNum(clampedOut)}`
-      );
-    }
-    const audioFadeChain = audioFadeParts.length > 0 ? `,${audioFadeParts.join(',')}` : '';
+    const audioFadeChain = buildFadeChain(clip, 'audio');
 
     filterParts.push(
       `[${inputIdx}:a]atrim=start=${fmtNum(srcStart)}:end=${fmtNum(srcEnd)},asetpts=PTS-STARTPTS${atempoChain},volume=${fmtNum(gain)}${audioFadeChain},adelay=${delayMs}|${delayMs}[${label}]`

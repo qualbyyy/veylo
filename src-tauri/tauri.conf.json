@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Timline",
+  "productName": "Veylo",
   "version": "0.1.0",
   "identifier": "dev.qualbyy.timline",
   "build": {
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Timline",
+        "title": "Veylo",
         "decorations": false,
         "width": 1360,
         "height": 860,
@@ -36,10 +36,10 @@
     "targets": "all",
     "fileAssociations": [
       {
-        "ext": ["timline"],
-        "name": "Timline Project",
-        "description": "Timline desktop video editor project",
-        "mimeType": "application/vnd.timline.project",
+        "ext": ["veylo", "timline"],
+        "name": "Veylo Project",
+        "description": "Veylo video editor project",
+        "mimeType": "application/vnd.veylo.project",
         "role": "Editor"
       }
     ],

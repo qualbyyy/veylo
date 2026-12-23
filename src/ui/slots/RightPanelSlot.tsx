@@ -1547,7 +1547,7 @@ export function RightPanelSlot({
 
             <div className="rounded-lg bg-[var(--bg-chrome)]/60 px-2.5 py-2 text-[11px] text-paper-muted">
               {!isTauri()
-                ? 'Экспорт через FFmpeg работает в настольной версии Timline.'
+                ? 'Экспорт через FFmpeg работает в настольной версии Veylo.'
                 : toolchain?.ffmpegAvailable
                   ? 'FFmpeg готов к экспорту.'
                   : 'Установите ffmpeg в системе (PATH), чтобы сохранять видео.'}
