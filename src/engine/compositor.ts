@@ -4,11 +4,14 @@ import {
   buildCanvasFilterString,
   computeAnimationTransform,
   computeEnvelopeAlpha,
+  getClipMaskGeometry,
   hasActiveEffects,
   normalizeChromaKey,
   normalizeClipAnimations,
   normalizeClipEffects,
+  normalizeClipMask,
   normalizeTitleStyle,
+  type ClipMaskSettings,
 } from '../core/effects';
 import type { PreviewQuality } from '../core/settings';
 import { hexToRgb } from '../core/themes';
@@ -125,11 +128,75 @@ function hexToRgba(hex: string, alpha: number): string {
   return `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${Math.max(0, Math.min(1, alpha))})`;
 }
 
+function drawMask(
+  ctx: CanvasRenderingContext2D,
+  mask: ClipMaskSettings,
+  width: number,
+  height: number
+): void {
+  const { x, y, radiusX, radiusY, directionX, directionY, halfBand } =
+    getClipMaskGeometry(mask, width, height);
+  ctx.fillStyle = '#fff';
+  if (mask.shape === 'linear') {
+    const span = halfBand || 1;
+    const gradient = ctx.createLinearGradient(
+      x - directionX * span, y - directionY * span,
+      x + directionX * span, y + directionY * span
+    );
+    gradient.addColorStop(halfBand ? 0 : 0.5, '#fff');
+    gradient.addColorStop(halfBand ? 1 : 0.5, 'transparent');
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, width, height);
+  } else if (mask.shape === 'circle') {
+    if (mask.feather === 0) {
+      ctx.beginPath();
+      ctx.ellipse(x, y, radiusX, radiusY, 0, 0, Math.PI * 2);
+      ctx.fill();
+      return;
+    }
+    ctx.translate(x, y);
+    ctx.scale(radiusX, radiusY);
+    const gradient = ctx.createRadialGradient(0, 0, 1 - mask.feather, 0, 0, 1);
+    gradient.addColorStop(0, '#fff');
+    gradient.addColorStop(1, 'transparent');
+    ctx.fillStyle = gradient;
+    ctx.fillRect(-x / radiusX, -y / radiusY, width / radiusX, height / radiusY);
+  } else if (mask.feather === 0) {
+    ctx.fillRect(x - radiusX, y - radiusY, 2 * radiusX, 2 * radiusY);
+  } else {
+    // Multiply the two ramps so the corners fade in both directions.
+    const horizontal = ctx.createLinearGradient(x - radiusX, 0, x + radiusX, 0);
+    const vertical = ctx.createLinearGradient(0, y - radiusY, 0, y + radiusY);
+    for (const gradient of [horizontal, vertical]) {
+      gradient.addColorStop(0, 'transparent');
+      gradient.addColorStop(mask.feather / 2, '#fff');
+      gradient.addColorStop(1 - mask.feather / 2, '#fff');
+      gradient.addColorStop(1, 'transparent');
+      ctx.fillStyle = gradient;
+      ctx.fillRect(0, 0, width, height);
+      ctx.globalCompositeOperation = 'destination-in';
+    }
+  }
+}
+
+function ensureBuffer(
+  ctx: CanvasRenderingContext2D | null, width: number, height: number
+): CanvasRenderingContext2D | null {
+  ctx ??= document.createElement('canvas').getContext('2d');
+  if (!ctx) return null;
+  if (ctx.canvas.width !== width) ctx.canvas.width = width;
+  if (ctx.canvas.height !== height) ctx.canvas.height = height;
+  return ctx;
+}
+
 export class CanvasCompositor implements FrameRenderer {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D | null;
   private scratchCanvas: HTMLCanvasElement | null = null;
   private scratchCtx: CanvasRenderingContext2D | null = null;
+  private maskCtx: CanvasRenderingContext2D | null = null;
+  private maskSource: ClipMaskSettings | null = null;
+  private motionCtx: CanvasRenderingContext2D | null = null;
   private keyCanvas: HTMLCanvasElement | null = null;
   private keyCtx: CanvasRenderingContext2D | null = null;
   private pool: MediaPool;
@@ -161,6 +228,26 @@ export class CanvasCompositor implements FrameRenderer {
       this.scratchCanvas.height = height;
     }
     return this.scratchCtx;
+  }
+
+  private applyMask(
+    ctx: CanvasRenderingContext2D, mask: ClipMaskSettings, renderW: number, renderH: number
+  ): void {
+    const { width, height } = this.canvas;
+    const maskCtx = this.maskCtx = ensureBuffer(this.maskCtx, width, height);
+    if (!maskCtx) return;
+    if (this.maskSource !== mask) {
+      maskCtx.save();
+      maskCtx.setTransform(width / renderW, 0, 0, height / renderH, 0, 0);
+      maskCtx.clearRect(0, 0, renderW, renderH);
+      drawMask(maskCtx, normalizeClipMask(mask), renderW, renderH);
+      maskCtx.restore();
+      this.maskSource = mask;
+    }
+    ctx.save();
+    ctx.globalCompositeOperation = mask.invert === true ? 'destination-out' : 'destination-in';
+    ctx.drawImage(maskCtx.canvas, 0, 0, renderW, renderH);
+    ctx.restore();
   }
 
   private ensureKeyScratch(width: number, height: number): CanvasRenderingContext2D | null {
@@ -203,6 +290,9 @@ export class CanvasCompositor implements FrameRenderer {
     if (this.canvas.height !== height) this.canvas.height = height;
     this.scratchCanvas = null;
     this.scratchCtx = null;
+    this.maskCtx = null;
+    this.maskSource = null;
+    this.motionCtx = null;
     this.keyCanvas = null;
     this.keyCtx = null;
     this.lastCompleteFrame = null;
@@ -255,6 +345,7 @@ export class CanvasCompositor implements FrameRenderer {
     this.resize(previewBufferSize(renderW, this.previewQuality), previewBufferSize(renderH, this.previewQuality));
     this.lastCompleteFrame = pendingVideo ? null : { doc, timeSec, layers };
     this.lastLayerBoxes.length = 0;
+    if (this.lastRenderW !== renderW || this.lastRenderH !== renderH) this.maskSource = null;
     this.lastRenderW = renderW;
     this.lastRenderH = renderH;
 
@@ -372,6 +463,8 @@ export class CanvasCompositor implements FrameRenderer {
     const pixelScale = this.canvas.width / renderW;
     const motionEffect = effects?.motionEffect ?? 'none';
     const chromaKey = clip.chromaKey?.enabled ? normalizeChromaKey(clip.chromaKey) : null;
+    const mask = clip.mask?.enabled === true ? clip.mask : null;
+    const blurFill = clip.blurFill && !chromaKey && (clip.kind === 'video' || clip.kind === 'image');
 
     // Переходы: шторки, диафрагма, слайд, зум, поворот, размытие, вспышка
     let trDx = (animTr.dxPct / 100) * renderW;
@@ -453,6 +546,7 @@ export class CanvasCompositor implements FrameRenderer {
     };
 
     const useEffects =
+      mask !== null ||
       (effects !== null && hasActiveEffects(effects)) ||
       trExtraBlur > 0.1 ||
       // WebKitGTK может заменить пиксели полупрозрачным видео вместо смешивания с нижним слоем.
@@ -461,7 +555,7 @@ export class CanvasCompositor implements FrameRenderer {
     ctx.save();
 
     // Размытый фон под другой формат кадра (9:16 <-> 16:9), как в InShot/CapCut
-    if (clip.blurFill && !chromaKey && (clip.kind === 'video' || clip.kind === 'image')) {
+    if (blurFill && !mask) {
       this.drawBlurFillBackdrop(ctx, layer, renderW, renderH);
     }
 
@@ -491,6 +585,7 @@ export class CanvasCompositor implements FrameRenderer {
         sctx.save();
         sctx.setTransform(pixelScale, 0, 0, this.canvas.height / renderH, 0, 0);
         sctx.clearRect(0, 0, renderW, renderH);
+        if (blurFill && mask) this.drawBlurFillBackdrop(sctx, layer, renderW, renderH);
 
         const baseFilter = effects
           ? buildCanvasFilterString(effects.blurPx > 0 ? { ...effects, blurPx: effects.blurPx * pixelScale } : effects)
@@ -557,25 +652,29 @@ export class CanvasCompositor implements FrameRenderer {
           ? blendModeToCanvasComposite(effects.blendMode)
           : 'source-over';
 
-        if (motionEffect === 'glow') {
-          ctx.save();
-          if ('filter' in ctx) ctx.filter = `blur(${12 * pixelScale}px) saturate(1.4)`;
-          ctx.globalAlpha = finalAlpha * 0.45;
-          ctx.drawImage(this.scratchCanvas, 0, 0, renderW, renderH);
-          ctx.restore();
+        let finishedLayer = this.scratchCanvas;
+        if (mask) {
+          // Build the motion effect on a transparent layer before the mask so it cannot spill outside.
+          const usesMotionBuffer = motionEffect === 'glow' || motionEffect === 'rgbShift' || motionEffect === 'glitch';
+          const mctx = usesMotionBuffer
+            ? (this.motionCtx = ensureBuffer(this.motionCtx, this.canvas.width, this.canvas.height))
+            : null;
+          const maskTarget = mctx ?? sctx;
+          maskTarget.save();
+          maskTarget.setTransform(pixelScale, 0, 0, this.canvas.height / renderH, 0, 0);
+          if (mctx) {
+            mctx.clearRect(0, 0, renderW, renderH);
+            this.drawMotionCopies(mctx, this.scratchCanvas, motionEffect, renderW, renderH, 1);
+            mctx.drawImage(this.scratchCanvas, 0, 0, renderW, renderH);
+            finishedLayer = mctx.canvas;
+          }
+          this.applyMask(maskTarget, mask, renderW, renderH);
+          maskTarget.restore();
+        } else {
+          this.drawMotionCopies(ctx, this.scratchCanvas, motionEffect, renderW, renderH, finalAlpha);
         }
 
-        if (motionEffect === 'rgbShift' || motionEffect === 'glitch') {
-          const offset = motionEffect === 'glitch' ? Math.max(4, renderW * 0.008) : Math.max(2, renderW * 0.004);
-          ctx.save();
-          ctx.globalAlpha = finalAlpha * 0.28;
-          ctx.globalCompositeOperation = 'screen';
-          ctx.drawImage(this.scratchCanvas, -offset, 0, renderW, renderH);
-          ctx.drawImage(this.scratchCanvas, offset, 0, renderW, renderH);
-          ctx.restore();
-        }
-
-        ctx.drawImage(this.scratchCanvas, 0, 0, renderW, renderH);
+        ctx.drawImage(finishedLayer, 0, 0, renderW, renderH);
 
         if (flashAlpha > 0.001) {
           ctx.save();
@@ -586,13 +685,10 @@ export class CanvasCompositor implements FrameRenderer {
           ctx.restore();
         }
 
+        ctx.restore();
         if (isSelected) {
-          ctx.globalCompositeOperation = 'source-over';
-          ctx.globalAlpha = 1;
           this.drawSelectionOutline(ctx, effectiveTr, renderW, renderH, bounds.boxW, bounds.boxH);
         }
-
-        ctx.restore();
         return;
       }
     }
@@ -625,6 +721,33 @@ export class CanvasCompositor implements FrameRenderer {
       this.drawSelectionOutline(ctx, effectiveTr, renderW, renderH, bounds.boxW, bounds.boxH);
     }
     ctx.restore();
+  }
+
+  private drawMotionCopies(
+    ctx: CanvasRenderingContext2D,
+    canvas: HTMLCanvasElement,
+    effect: ReturnType<typeof normalizeClipEffects>['motionEffect'],
+    renderW: number,
+    renderH: number,
+    alpha: number,
+  ): void {
+    if (effect === 'glow') {
+      ctx.save();
+      if ('filter' in ctx) ctx.filter = `blur(${12 * this.canvas.width / renderW}px) saturate(1.4)`;
+      ctx.globalAlpha = alpha * 0.45;
+      ctx.drawImage(canvas, 0, 0, renderW, renderH);
+      ctx.restore();
+    }
+
+    if (effect === 'rgbShift' || effect === 'glitch') {
+      const offset = effect === 'glitch' ? Math.max(4, renderW * 0.008) : Math.max(2, renderW * 0.004);
+      ctx.save();
+      ctx.globalAlpha = alpha * 0.28;
+      ctx.globalCompositeOperation = 'screen';
+      ctx.drawImage(canvas, -offset, 0, renderW, renderH);
+      ctx.drawImage(canvas, offset, 0, renderW, renderH);
+      ctx.restore();
+    }
   }
 
   private drawBlurFillBackdrop(
@@ -940,6 +1063,9 @@ export class CanvasCompositor implements FrameRenderer {
     this.ctx = null;
     this.scratchCtx = null;
     this.scratchCanvas = null;
+    this.maskCtx = null;
+    this.maskSource = null;
+    this.motionCtx = null;
     this.keyCtx = null;
     this.keyCanvas = null;
     this.lastCompleteFrame = null;

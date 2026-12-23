@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { addClip, resetDocument, updateClip } from '../src/core/commands';
 import type { TransitionType } from '../src/core/effects';
 import { useDocumentStore } from '../src/core/store';
@@ -9,6 +9,7 @@ interface DrawOp {
   args: unknown[];
   globalAlpha: number;
   fillStyle: string;
+  composite: string;
 }
 
 function createSpyCanvas(width = 1920, height = 1080) {
@@ -17,9 +18,10 @@ function createSpyCanvas(width = 1920, height = 1080) {
   let globalCompositeOperation = 'source-over';
   let fillStyle = '#000000';
   let filter = 'none';
+  const stack: { globalAlpha: number; globalCompositeOperation: string; fillStyle: string; filter: string }[] = [];
 
   const record = (op: string) => (...args: unknown[]) => {
-    ops.push({ op, args, globalAlpha, fillStyle });
+    ops.push({ op, args, globalAlpha, fillStyle, composite: globalCompositeOperation });
   };
 
   const ctx = {
@@ -31,8 +33,15 @@ function createSpyCanvas(width = 1920, height = 1080) {
     set fillStyle(v: string) { fillStyle = v; },
     get filter() { return filter; },
     set filter(v: string) { filter = v; },
-    save: record('save'),
-    restore: record('restore'),
+    save() {
+      stack.push({ globalAlpha, globalCompositeOperation, fillStyle, filter });
+      record('save')();
+    },
+    restore() {
+      const saved = stack.pop();
+      if (saved) ({ globalAlpha, globalCompositeOperation, fillStyle, filter } = saved);
+      record('restore')();
+    },
     setTransform: record('setTransform'),
     clearRect: record('clearRect'),
     fillRect: record('fillRect'),
@@ -40,11 +49,23 @@ function createSpyCanvas(width = 1920, height = 1080) {
     closePath: record('closePath'),
     rect: record('rect'),
     arc: record('arc'),
+    ellipse: record('ellipse'),
+    fill: record('fill'),
+    stroke: record('stroke'),
+    moveTo: record('moveTo'),
+    lineTo: record('lineTo'),
     clip: record('clip'),
     translate: record('translate'),
     rotate: record('rotate'),
     scale: record('scale'),
-    createRadialGradient: () => ({ addColorStop: () => {} }),
+    createRadialGradient: (...args: number[]) => {
+      record('radialGradient')(...args);
+      return { addColorStop: record('colorStop') };
+    },
+    createLinearGradient: (...args: number[]) => {
+      record('linearGradient')(...args);
+      return { addColorStop: record('colorStop') };
+    },
     drawImage: record('drawImage'),
   };
 
@@ -54,6 +75,7 @@ function createSpyCanvas(width = 1920, height = 1080) {
     getContext: () => ctx,
   } as unknown as HTMLCanvasElement;
 
+  Object.assign(ctx, { canvas });
   return { canvas, ops, clear: () => { ops.length = 0; } };
 }
 
@@ -154,5 +176,48 @@ describe('CanvasCompositor preview transitions', () => {
     const e = 1 - 0.5 ** 3;
     expect(rot?.args[0]).toBeCloseTo((((1 - e) * -180) * Math.PI) / 180, 4);
     expect(sc?.args[0]).toBeCloseTo(0.4 + 0.6 * e, 3);
+  });
+});
+
+describe('CanvasCompositor clip masks', () => {
+  beforeEach(() => resetDocument({ empty: true }));
+
+  it.each([
+    ['circle', 0, false, 'ellipse', [1440, 270, 480, 216, 0, 0, Math.PI * 2]],
+    ['circle', 0.2, false, 'radialGradient', [0, 0, 0.8, 0, 0, 1]],
+    ['rect', 0, false, 'fillRect', [960, 54, 960, 432]],
+    ['rect', 0.2, false, 'linearGradient', [960, 0, 1920, 0]],
+    ['linear', 0.2, true, 'linearGradient', [1440, 162, 1440, 378]],
+  ] as const)('draws a %s with softness %s and inversion %s', (shape, feather, invert, op, args) => {
+    const clip = addClip({
+      kind: 'color', transform: { opacity: 0.5 },
+      mask: { enabled: true, shape, feather, invert, width: 0.5, height: 0.4, centerX: 0.25, centerY: -0.25, angleDeg: 90 },
+    });
+    const main = createSpyCanvas();
+    const layer = createSpyCanvas();
+    const mask = createSpyCanvas();
+    const createElement = vi.spyOn(document, 'createElement')
+      .mockReturnValueOnce(layer.canvas)
+      .mockReturnValueOnce(mask.canvas);
+    const compositor = new CanvasCompositor(main.canvas);
+
+    try {
+      compositor.setPreviewQuality('full');
+      compositor.render(useDocumentStore.getState().doc, 0.5, [clip.id]);
+      expect(mask.ops.find((item) => item.op === op)?.args).toEqual(args);
+      if (feather > 0) expect(mask.ops.some((item) => item.op === 'colorStop')).toBe(true);
+      expect(layer.ops.find((item) => item.op === 'drawImage')?.composite)
+        .toBe(invert ? 'destination-out' : 'destination-in');
+      const drawing = main.ops.find((item) => item.op === 'drawImage');
+      expect(drawing?.args[0]).toBe(layer.canvas);
+      expect(drawing?.globalAlpha).toBe(0.5);
+      const outline = main.ops.find((item) => item.op === 'stroke');
+      expect(outline?.composite).toBe('source-over');
+      expect(outline?.globalAlpha).toBe(1);
+      expect(layer.ops.some((item) => item.op === 'stroke')).toBe(false);
+    } finally {
+      compositor.dispose();
+      createElement.mockRestore();
+    }
   });
 });

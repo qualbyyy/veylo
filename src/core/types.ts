@@ -3,6 +3,7 @@ import type {
   ClipAnimations,
   ClipEffects,
   ClipFade,
+  ClipMaskSettings,
   ClipTransition,
   TitleStyle,
 } from './effects';
@@ -93,6 +94,8 @@ export interface TimelineClip {
   transitionIn?: ClipTransition;
   /** Хромакей (вырез любого цвета, по умолчанию зелёный). */
   chromaKey?: ChromaKeySettings;
+  /** Альфа-маска в координатах кадра. */
+  mask?: ClipMaskSettings;
   /** Анимации входа, выхода и движения (петли). */
   animations?: ClipAnimations;
   /** Отзеркаливание по горизонтали / вертикали. */

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Copy,
   Download,
@@ -27,7 +27,9 @@ import {
   ANIM_OUT_OPTIONS,
   BLEND_MODE_OPTIONS,
   CHROMA_KEY_SWATCHES,
+  DEFAULT_CLIP_MASK,
   EFFECT_PRESETS,
+  MASK_SHAPE_OPTIONS,
   MOTION_EFFECT_OPTIONS,
   TITLE_STYLE_PRESETS,
   TRANSITION_OPTIONS,
@@ -36,12 +38,15 @@ import {
   normalizeClipAnimations,
   normalizeClipEffects,
   normalizeClipFade,
+  normalizeClipMask,
   normalizeClipTransition,
   normalizeTitleStyle,
   type BlendMode,
   type ClipAnimIn,
   type ClipAnimLoop,
   type ClipAnimOut,
+  type ClipMaskSettings,
+  type MaskShape,
   type MotionEffect,
   type TitleStyle,
   type TransitionType,
@@ -226,6 +231,81 @@ const CLIP_KIND_LABELS: Record<ClipKind, string> = {
 };
 
 type InspectorTab = 'clip' | 'project' | 'export';
+
+function ClipMaskSection({ clip }: { clip: TimelineClip }) {
+  const mask = normalizeClipMask(clip.mask);
+  const drag = useRef<'idle' | 'pending' | 'paused'>('idle');
+
+  const changeField = (patch: Partial<ClipMaskSettings>) => {
+    const updated = updateClip(clip.id, { mask: patch });
+    // The first change records the original document, then the rest of the drag stays in that Undo step.
+    if (updated && drag.current === 'pending') {
+      pauseHistory();
+      drag.current = 'paused';
+    }
+  };
+
+  const endDrag = () => {
+    if (drag.current === 'paused') resumeHistory();
+    drag.current = 'idle';
+  };
+  const shapeFields = mask.shape === 'linear'
+    ? ([['angleDeg', 'Угол', -180, 180, '°']] as const)
+    : ([
+      ['width', 'Ширина', 5, 150, '%'],
+      ['height', 'Высота', 5, 150, '%'],
+    ] as const);
+  const fields = [
+    ['centerX', 'Центр X', -50, 50, '%'],
+    ['centerY', 'Центр Y', -50, 50, '%'],
+    ...shapeFields,
+    ['feather', 'Мягкость', 0, 100, '%'],
+  ] as const;
+
+  return (
+    <CollapsibleSection title="Маска" defaultOpen={false}>
+      <div className="space-y-2">
+        <Checkbox
+          checked={mask.enabled}
+          label="Включить маску"
+          onChange={(enabled) => updateClip(clip.id, { mask: { enabled } })}
+        />
+        {mask.enabled && (
+          <>
+            <Select
+              ariaLabel="Форма маски"
+              value={mask.shape}
+              options={MASK_SHAPE_OPTIONS}
+              onChange={(shape) => updateClip(clip.id, { mask: { shape: shape as MaskShape } })}
+            />
+            <Checkbox
+              checked={mask.invert}
+              label="Инвертировать"
+              onChange={(invert) => updateClip(clip.id, { mask: { invert } })}
+            />
+            {fields.map(([field, label, min, max, unit]) => {
+              const factor = field === 'angleDeg' ? 1 : 100;
+              return (
+                <ScrubPill
+                  key={field}
+                  label={label}
+                  value={Math.round(mask[field] * factor)}
+                  min={min}
+                  max={max}
+                  unit={unit}
+                  defaultValue={Math.round(DEFAULT_CLIP_MASK[field] * factor)}
+                  onChangeStart={() => { drag.current = 'pending'; }}
+                  onChange={(value) => changeField({ [field]: value / factor })}
+                  onChangeEnd={endDrag}
+                />
+              );
+            })}
+          </>
+        )}
+      </div>
+    </CollapsibleSection>
+  );
+}
 
 export function RightPanelSlot({
   className = '',
@@ -755,6 +835,8 @@ export function RightPanelSlot({
                 </div>
               </CollapsibleSection>
             )}
+
+            {selectedClip.kind !== 'audio' && <ClipMaskSection key={selectedClip.id} clip={selectedClip} />}
 
             {selectedClip.kind !== 'audio' && clipAnim && (
               <CollapsibleSection title="Анимация" defaultOpen={false}>

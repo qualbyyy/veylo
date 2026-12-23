@@ -20,6 +20,31 @@ function addVideo() {
 describe('FFmpeg export parity', () => {
   beforeEach(() => resetDocument({ name: 'Export parity', empty: true }));
 
+  it.each([
+    ['circle', 'clip((1-hypot(', false],
+    ['rect', 'clip((1-abs(', false],
+    ['linear', 'clip(0.5-', false],
+    ['circle', '1-(clip((1-hypot(', true],
+  ] as const)('places a %s mask on the canvas via %s (invert=%s)', (shape, expression, invert) => {
+    const clip = addVideo();
+    updateClip(clip.id, {
+      mask: { enabled: true, shape, invert, centerX: 0.25, centerY: -0.25, width: 0.8, height: 0.4, angleDeg: 90 },
+      transform: { x: 20, opacity: 0.5 },
+    });
+    const filter = graph();
+    expect(filter).toContain("overlay=x='(W-w)/2+20'");
+    expect(filter).toContain("[v_0_placed]format=gbrap,geq=");
+    expect(filter).toContain(`a='alpha(X,Y)*(${expression}`);
+    expect(filter).toContain('[v_0_masked]settb=AVTB');
+    expect(filter).toContain('/W-1440');
+    expect(filter).toContain('/H-270');
+    if (shape === 'linear') expect(filter).toContain('*(0)+((Y+0.5)*1080/H-270)*(1)');
+    else expect(filter).toContain('/768');
+
+    updateClip(clip.id, { mask: { enabled: false } });
+    expect(graph()).not.toContain('[v_0_masked]');
+  });
+
   it('keeps the outgoing picture under an adjacent crossfade, including at source EOF', () => {
     const incoming = addVideo();
     const outgoing = addClip({ kind: 'video', assetId: incoming.assetId!, startSec: 0, durationSec: 1 });

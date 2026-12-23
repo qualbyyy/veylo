@@ -1,6 +1,7 @@
 import { pickOpenFile, saveFileBytes, type FileFilter } from '../platform/io';
 import { APP_CONFIG } from './appConfig';
 import { loadDocument } from './commands';
+import { normalizeClipMask } from './effects';
 import { recordRecentProject } from './recentProjects';
 import { clearDocumentDraft } from './settings';
 import { useDocumentStore } from './store';
@@ -198,6 +199,7 @@ function parseClip(raw: unknown, index: number, fallbackTrackId: string): Timeli
     muted: typeof rec.muted === 'boolean' ? rec.muted : false,
     disabled: typeof rec.disabled === 'boolean' ? rec.disabled : false,
     color: typeof rec.color === 'string' && HEX_COLOR_RE.test(rec.color) ? rec.color : '#3b82f6',
+    ...(rec.mask && typeof rec.mask === 'object' ? { mask: normalizeClipMask(rec.mask) } : {}),
     ...(typeof rec.text === 'string' ? { text: rec.text } : {}),
     transform: createDefaultTransform({
       x: typeof rawTransform.x === 'number' ? rawTransform.x : undefined,

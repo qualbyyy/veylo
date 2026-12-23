@@ -12,12 +12,14 @@ import {
   normalizeClipAnimations,
   normalizeClipEffects,
   normalizeClipFade,
+  normalizeClipMask,
   normalizeClipTransition,
   normalizeTitleStyle,
   type ChromaKeySettings,
   type ClipAnimations,
   type ClipEffects,
   type ClipFade,
+  type ClipMaskSettings,
   type ClipTransition,
   type TitleStyle,
 } from './effects';
@@ -447,6 +449,7 @@ export interface AddClipInput {
   titleStyle?: Partial<TitleStyle>;
   effects?: Partial<ClipEffects>;
   fade?: Partial<ClipFade>;
+  mask?: Partial<ClipMaskSettings>;
   transitionIn?: Partial<ClipTransition>;
   transform?: Partial<ClipTransform>;
   notes?: string;
@@ -527,6 +530,7 @@ export function addClip(input: AddClipInput = {}): TimelineClip {
     ...(input.titleStyle ? { titleStyle: normalizeTitleStyle(input.titleStyle) } : {}),
     ...(input.effects ? { effects: normalizeClipEffects(input.effects) } : {}),
     ...(input.fade ? { fade: normalizeClipFade(input.fade) } : {}),
+    ...(input.mask ? { mask: normalizeClipMask(input.mask) } : {}),
     ...(input.transitionIn ? { transitionIn: normalizeClipTransition(input.transitionIn) } : {}),
     transform: createDefaultTransform(input.transform),
     ...(typeof input.notes === 'string' ? { notes: input.notes } : {}),
@@ -544,12 +548,13 @@ export interface UpdateClipPatch
   extends Partial<
     Omit<
       TimelineClip,
-      'id' | 'transform' | 'effects' | 'fade' | 'transitionIn' | 'titleStyle' | 'chromaKey' | 'animations'
+      'id' | 'transform' | 'effects' | 'fade' | 'transitionIn' | 'titleStyle' | 'chromaKey' | 'animations' | 'mask'
     >
   > {
   transform?: Partial<ClipTransform>;
   effects?: Partial<ClipEffects>;
   fade?: Partial<ClipFade>;
+  mask?: Partial<ClipMaskSettings>;
   transitionIn?: Partial<ClipTransition>;
   titleStyle?: Partial<TitleStyle>;
   chromaKey?: Partial<ChromaKeySettings>;
@@ -576,6 +581,7 @@ export function updateClip(id: string, patch: UpdateClipPatch): TimelineClip | n
         transitionIn: patchTransitionIn,
         titleStyle: patchTitleStyle,
         chromaKey: patchChromaKey,
+        mask: patchMask,
         animations: patchAnimations,
         transform: patchTransform,
         ...restPatch
@@ -632,6 +638,7 @@ export function updateClip(id: string, patch: UpdateClipPatch): TimelineClip | n
         ...(patchChromaKey !== undefined
           ? { chromaKey: normalizeChromaKey({ ...clip.chromaKey, ...patchChromaKey }) }
           : {}),
+        ...(patchMask !== undefined ? { mask: normalizeClipMask({ ...clip.mask, ...patchMask }) } : {}),
         ...(patchAnimations !== undefined
           ? { animations: normalizeClipAnimations({ ...clip.animations, ...patchAnimations }) }
           : {}),
@@ -812,6 +819,7 @@ export function splitClipAtTime(
       ...(clip.fade ? { fade: { inSec: clip.fade.inSec, outSec: 0 } } : {}),
       ...(clip.transitionIn ? { transitionIn: { ...clip.transitionIn } } : {}),
       ...(clip.titleStyle ? { titleStyle: { ...clip.titleStyle } } : {}),
+      ...(clip.mask ? { mask: { ...clip.mask } } : {}),
     };
     const right: TimelineClip = {
       ...clip,
@@ -823,6 +831,7 @@ export function splitClipAtTime(
       ...(clip.effects ? { effects: { ...clip.effects } } : {}),
       ...(clip.fade ? { fade: { inSec: 0, outSec: clip.fade.outSec } } : {}),
       ...(clip.titleStyle ? { titleStyle: { ...clip.titleStyle } } : {}),
+      ...(clip.mask ? { mask: { ...clip.mask } } : {}),
     };
     result = { left, right };
 
@@ -892,6 +901,7 @@ export function duplicateClips(ids: string[]): TimelineClip[] {
         ...(clip.fade ? { fade: { ...clip.fade } } : {}),
         ...(clip.transitionIn ? { transitionIn: { ...clip.transitionIn } } : {}),
         ...(clip.titleStyle ? { titleStyle: { ...clip.titleStyle } } : {}),
+        ...(clip.mask ? { mask: { ...clip.mask } } : {}),
       };
       copies.push(copy);
       created.push(copy);
@@ -1099,6 +1109,7 @@ export function copyClips(ids: string[]): number {
     ...(c.fade ? { fade: { ...c.fade } } : {}),
     ...(c.transitionIn ? { transitionIn: { ...c.transitionIn } } : {}),
     ...(c.titleStyle ? { titleStyle: { ...c.titleStyle } } : {}),
+    ...(c.mask ? { mask: { ...c.mask } } : {}),
     ...(c.chromaKey ? { chromaKey: { ...c.chromaKey } } : {}),
     ...(c.animations ? { animations: { ...c.animations } } : {}),
   }));
@@ -1131,6 +1142,7 @@ export function pasteClipsAtTime(atSec: number): TimelineClip[] {
         ...(src.fade ? { fade: { ...src.fade } } : {}),
         ...(src.transitionIn ? { transitionIn: { ...src.transitionIn } } : {}),
         ...(src.titleStyle ? { titleStyle: { ...src.titleStyle } } : {}),
+        ...(src.mask ? { mask: { ...src.mask } } : {}),
         ...(src.chromaKey ? { chromaKey: { ...src.chromaKey } } : {}),
         ...(src.animations ? { animations: { ...src.animations } } : {}),
       };
@@ -1149,6 +1161,7 @@ export function pasteClipsAtTime(atSec: number): TimelineClip[] {
 let styleClipboard: {
   effects?: ClipEffects;
   chromaKey?: ChromaKeySettings;
+  mask?: ClipMaskSettings;
   animations?: ClipAnimations;
   fade?: ClipFade;
   blurFill?: boolean;
@@ -1164,6 +1177,7 @@ export function copyClipStyle(clipId: string): boolean {
   styleClipboard = {
     ...(clip.effects ? { effects: { ...clip.effects } } : {}),
     ...(clip.chromaKey ? { chromaKey: { ...clip.chromaKey } } : {}),
+    ...(clip.mask ? { mask: { ...clip.mask } } : {}),
     ...(clip.animations ? { animations: { ...clip.animations } } : {}),
     ...(clip.fade ? { fade: { ...clip.fade } } : {}),
     ...(clip.blurFill !== undefined ? { blurFill: clip.blurFill } : {}),
@@ -1183,6 +1197,7 @@ export function pasteClipStyle(clipIds: readonly string[]): number {
       return {
         ...c,
         ...(saved.effects ? { effects: normalizeClipEffects(saved.effects) } : {}),
+        ...(saved.mask ? { mask: normalizeClipMask(saved.mask) } : {}),
         ...(saved.chromaKey ? { chromaKey: normalizeChromaKey(saved.chromaKey) } : {}),
         ...(saved.animations ? { animations: normalizeClipAnimations(saved.animations) } : {}),
         ...(saved.fade ? { fade: normalizeClipFade(saved.fade) } : {}),

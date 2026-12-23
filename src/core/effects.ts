@@ -135,6 +135,38 @@ export interface EffectPreset {
   effects: Partial<ClipEffects>;
 }
 
+export type MaskShape = 'circle' | 'rect' | 'linear';
+
+export interface ClipMaskSettings {
+  enabled: boolean;
+  shape: MaskShape;
+  invert: boolean;
+  centerX: number;
+  centerY: number;
+  width: number;
+  height: number;
+  feather: number;
+  angleDeg: number;
+}
+
+export const DEFAULT_CLIP_MASK: Readonly<ClipMaskSettings> = Object.freeze({
+  enabled: false,
+  shape: 'circle',
+  invert: false,
+  centerX: 0,
+  centerY: 0,
+  width: 0.6,
+  height: 0.6,
+  feather: 0.08,
+  angleDeg: 0,
+});
+
+export const MASK_SHAPE_OPTIONS: ReadonlyArray<{ value: MaskShape; label: string }> = [
+  { value: 'circle', label: 'Круг / Эллипс' },
+  { value: 'rect', label: 'Прямоугольник' },
+  { value: 'linear', label: 'Градиент' },
+];
+
 export const DEFAULT_CHROMA_KEY: Readonly<ChromaKeySettings> = Object.freeze({
   enabled: false,
   color: '#00b140',
@@ -546,6 +578,37 @@ export const EFFECT_PRESETS: readonly EffectPreset[] = [
 function clampNum(value: number | undefined, fallback: number, min: number, max: number): number {
   if (value === undefined || !Number.isFinite(value)) return fallback;
   return Math.max(min, Math.min(max, value));
+}
+
+export function normalizeClipMask(raw?: Partial<ClipMaskSettings> | null): ClipMaskSettings {
+  const defaults = DEFAULT_CLIP_MASK;
+  return {
+    enabled: raw?.enabled === true,
+    shape: raw?.shape === 'rect' || raw?.shape === 'linear' ? raw.shape : defaults.shape,
+    invert: raw?.invert === true,
+    centerX: clampNum(raw?.centerX, defaults.centerX, -0.5, 0.5),
+    centerY: clampNum(raw?.centerY, defaults.centerY, -0.5, 0.5),
+    width: clampNum(raw?.width, defaults.width, 0.05, 1.5),
+    height: clampNum(raw?.height, defaults.height, 0.05, 1.5),
+    feather: clampNum(raw?.feather, defaults.feather, 0, 1),
+    angleDeg: clampNum(raw?.angleDeg, defaults.angleDeg, -180, 180),
+  };
+}
+
+export function getClipMaskGeometry(mask: ClipMaskSettings, width: number, height: number) {
+  const radians = (mask.angleDeg * Math.PI) / 180;
+  const directionX = Math.round(Math.cos(radians) * 1e12) / 1e12;
+  const directionY = Math.round(Math.sin(radians) * 1e12) / 1e12;
+  return {
+    x: (0.5 + mask.centerX) * width,
+    y: (0.5 + mask.centerY) * height,
+    radiusX: mask.width * width / 2,
+    radiusY: mask.height * height / 2,
+    directionX,
+    directionY,
+    // Full width of the soft band is a fraction of the frame projected onto the gradient axis.
+    halfBand: (Math.abs(directionX) * width + Math.abs(directionY) * height) * mask.feather / 2,
+  };
 }
 
 export function normalizeChromaKey(raw?: Partial<ChromaKeySettings> | null): ChromaKeySettings {

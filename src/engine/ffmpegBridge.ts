@@ -1,16 +1,19 @@
 import { APP_CONFIG } from '../core/appConfig';
 import {
   getClipFadeTimings,
+  getClipMaskGeometry,
   hasActiveEffects,
   normalizeChromaKey,
   normalizeClipAnimations,
   normalizeClipEffects,
+  normalizeClipMask,
   normalizeTitleStyle,
   type BlendMode,
   type ChromaKeySettings,
   type ClipEffects,
+  type ClipMaskSettings,
 } from '../core/effects';
-import type { MediaAsset, TimlineDocument, TimelineClip } from '../core/types';
+import type { MediaAsset, SequenceSettings, TimlineDocument, TimelineClip } from '../core/types';
 import { isTauri } from '../platform/io';
 import { getProjectDurationSec, getVisualRenderTracks } from './timelineMath';
 
@@ -327,6 +330,27 @@ function filterAlpha(expr: string): string {
   return `format=gbrap,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*(${expr.replace(/\bt\b/g, 'T')})':i=nearest`;
 }
 
+function buildClipMaskAlpha(mask: ClipMaskSettings, sequence: SequenceSettings): string {
+  const { width, height } = sequence;
+  const { x, y, radiusX, radiusY, directionX, directionY, halfBand } = getClipMaskGeometry(mask, width, height);
+  // Sample at pixel centers, mapped back to preview coordinates for exports at any aspect ratio.
+  const dx = `((X+0.5)*${width}/W-${x})`;
+  const dy = `((Y+0.5)*${height}/H-${y})`;
+  const edge = (distance: string) =>
+    mask.feather === 0 ? `lte(${distance},1)` : `clip((1-${distance})/${mask.feather},0,1)`;
+
+  let alpha: string;
+  if (mask.shape === 'linear') {
+    const projection = `(${dx}*(${directionX})+${dy}*(${directionY}))`;
+    alpha = halfBand ? `clip(0.5-${projection}/${2 * halfBand},0,1)` : `lte(${projection},0)`;
+  } else if (mask.shape === 'circle') {
+    alpha = edge(`hypot(${dx}/${radiusX},${dy}/${radiusY})`);
+  } else {
+    alpha = `${edge(`abs(${dx})/${radiusX}`)}*${edge(`abs(${dy})/${radiusY}`)}`;
+  }
+  return mask.invert ? `1-(${alpha})` : alpha;
+}
+
 function buildDrawtext(clip: TimelineClip, height: number, scale: number, x = 0, y = 0): string {
   const style = normalizeTitleStyle(clip.titleStyle);
   const text = escapeDrawtext((clip.text ?? clip.name).trim() || 'Титр');
@@ -366,7 +390,8 @@ function compositeBlend(
 
 function finishVideoLayer(
   filters: string[], layer: string, id: string, width: number,
-  motion: ReturnType<typeof buildVideoMotion>, effect: ClipEffects['motionEffect']
+  motion: ReturnType<typeof buildVideoMotion>, effect: ClipEffects['motionEffect'],
+  maskAlpha: string | null
 ): string {
   if (motion.blur.length) {
     const blurred = `${id}_blur`;
@@ -400,6 +425,11 @@ function finishVideoLayer(
     filters.push(`${layer}${filterAlpha(motion.wipe.mask)}:enable='lt(t,${fmtNum(motion.wipe.durationSec)})'[${wiped}]`);
     layer = `[${wiped}]`;
   }
+  if (maskAlpha) {
+    const masked = `${id}_masked`;
+    filters.push(`${layer}${filterAlpha(maskAlpha)}[${masked}]`);
+    layer = `[${masked}]`;
+  }
   return layer;
 }
 
@@ -414,8 +444,8 @@ export function buildFfmpegRenderPlan(
   const exp = doc.exportSettings;
   const seq = doc.sequence;
   const durationSec = getProjectDurationSec(doc);
-  const width = Math.max(160, Math.round(exp.width || seq.width));
-  const height = Math.max(160, Math.round(exp.height || seq.height));
+  const width = Math.max(160, 2 * Math.floor(Math.round(exp.width || seq.width) / 2));
+  const height = Math.max(160, 2 * Math.floor(Math.round(exp.height || seq.height) / 2));
   const fps = Math.max(1, exp.fps || seq.fps);
   const sampleRate = Math.max(8000, seq.sampleRate || 48000);
   const bg = normalizeFfmpegColor(seq.backgroundColor);
@@ -480,7 +510,9 @@ export function buildFfmpegRenderPlan(
     const motion = buildVideoMotion(clip, start, width, height);
     const effect = normalizeClipEffects(clip.effects);
     const blendMode = FFMPEG_BLEND_MODES[effect.blendMode];
-    const needsCanvas = blendMode || motion.wipe || motion.blur.length
+    const mask = clip.mask?.enabled === true ? normalizeClipMask(clip.mask) : null;
+    const maskAlpha = mask ? buildClipMaskAlpha(mask, seq) : null;
+    const needsCanvas = mask || blendMode || motion.wipe || motion.blur.length
       || effect.motionEffect === 'glow' || effect.motionEffect === 'rgbShift' || effect.motionEffect === 'glitch';
     const animated = motion.x.length || motion.y.length || motion.scale.length
       || motion.rotation.length || motion.alpha.length || motion.blur.length || motion.wipe;
@@ -500,6 +532,7 @@ export function buildFfmpegRenderPlan(
     const canvas = `s=${width}x${height}:r=${fmtNum(fps)}:d=${fmtNum(displayDuration)}`;
     let sourceChain: string;
     let ckChain = '';
+    let maskedBackdrop: string | null = null;
     if (clip.kind === 'color') {
       sourceChain = `color=c=${normalizeFfmpegColor(clip.color, '0x1e293b')}:${canvas}`;
       if (scaledW !== width || scaledH !== height) sourceChain += `,scale=${scaledW}:${scaledH}`;
@@ -521,11 +554,20 @@ export function buildFfmpegRenderPlan(
       if (clip.blurFill && !clip.chromaKey?.enabled) {
         const bgLabel = `${id}_bg`;
         const backdrop = `${id}_backdrop`;
-        filterParts.push(
-          `[${inputIdx}:v]${trim},scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},gblur=sigma=22,settb=AVTB,setpts=PTS+${fmtNum(start)}/TB[${bgLabel}]`,
-          `${currentVideoLabel}[${bgLabel}]overlay=0:0:enable='${enable}':eof_action=${eof}[${backdrop}]`
-        );
-        currentVideoLabel = `[${backdrop}]`;
+        if (mask) {
+          const coverWidth = Math.ceil(width * 1.08 / 2) * 2;
+          const coverHeight = Math.ceil(height * 1.08 / 2) * 2;
+          filterParts.push(
+            `[${inputIdx}:v]${trim},fps=${fmtNum(fps)},scale=${coverWidth}:${coverHeight}:force_original_aspect_ratio=increase,crop=${width}:${height},gblur=sigma=22,format=rgba,lutrgb=r='val*0.68':g='val*0.68':b='val*0.68'[${bgLabel}]`
+          );
+          maskedBackdrop = `[${bgLabel}]`;
+        } else {
+          filterParts.push(
+            `[${inputIdx}:v]${trim},scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},gblur=sigma=22,settb=AVTB,setpts=PTS+${fmtNum(start)}/TB[${bgLabel}]`,
+            `${currentVideoLabel}[${bgLabel}]overlay=0:0:enable='${enable}':eof_action=${eof}[${backdrop}]`
+          );
+          currentVideoLabel = `[${backdrop}]`;
+        }
       }
       sourceChain = `[${inputIdx}:v]${trim}${rate},scale=${scaledW}:${scaledH}:force_original_aspect_ratio=decrease`;
       ckChain = buildFfmpegChromaKeyFilter(clip.chromaKey);
@@ -544,6 +586,8 @@ export function buildFfmpegRenderPlan(
       : '';
     const alpha = opacity < 0.999 ? `,colorchannelmixer=aa=${fmtNum(opacity)}` : '';
     const animAlpha = motion.alpha.length ? `,${filterAlpha(motion.alpha.join('*'))}` : '';
+    const opacityChain = `${alpha}${fadeChain}${animAlpha}`;
+    const sourceOpacity = maskedBackdrop ? '' : opacityChain;
     const graded = applyVignette(filterParts, `${sourceChain}${flip}${fxChain},format=rgba`, `${id}_vignette`, effect.vignette);
     const rotAndScale = motion.rotation.length > 0 && motion.scale.length > 0;
     let chain: string;
@@ -553,12 +597,12 @@ export function buildFfmpegRenderPlan(
       const evenDiag = diag % 2 === 0 ? diag : diag + 1;
       const rotExpr = `(${[fmtNum(rotationDeg), ...motion.rotation].join('+')})*PI/180`;
       filterParts.push(
-        `${graded}${ckChain}${alpha}${fadeChain}${animAlpha}${zoom}[${id}_scaled]`,
+        `${graded}${ckChain}${sourceOpacity}${zoom}[${id}_scaled]`,
         `color=c=black@0:s=${evenDiag}x${evenDiag}:r=${fmtNum(fps)}:d=${fmtNum(displayDuration)},format=rgba[${id}_rotbg]`
       );
       chain = `[${id}_rotbg][${id}_scaled]overlay=x='(W-w)/2':y='(H-h)/2':format=rgb,rotate='${rotExpr}':c=none,setsar=1`;
     } else {
-      chain = `${graded}${ckChain}${alpha}${fadeChain}${animAlpha}${dynamicRotation || staticRotation}${zoom},setsar=1`;
+      chain = `${graded}${ckChain}${sourceOpacity}${dynamicRotation || staticRotation}${zoom},setsar=1`;
     }
     const position = (center: string, offset: number, movement: string[]) => {
       const time = needsCanvas ? 't' : `(t-${fmtNum(start)})`;
@@ -568,12 +612,14 @@ export function buildFfmpegRenderPlan(
 
     if (needsCanvas) {
       const placed = `${id}_placed`;
+      filterParts.push(`${chain}[${source}]`);
+      if (!maskedBackdrop) filterParts.push(`color=c=black@0:${canvas},format=rgba[${id}_canvas]`);
+      const base = maskedBackdrop ?? `[${id}_canvas]`;
+      const placedOpacity = maskedBackdrop ? opacityChain : '';
       filterParts.push(
-        `${chain}[${source}]`,
-        `color=c=black@0:${canvas},format=rgba[${id}_canvas]`,
-        `[${id}_canvas][${source}]overlay=${xy}:format=rgb:eof_action=${eof}[${placed}]`
+        `${base}[${source}]overlay=${xy}:format=rgb:eof_action=${eof}${placedOpacity}[${placed}]`
       );
-      const layer = finishVideoLayer(filterParts, `[${placed}]`, id, width, motion, effect.motionEffect);
+      const layer = finishVideoLayer(filterParts, `[${placed}]`, id, width, motion, effect.motionEffect, maskAlpha);
       const timed = `${id}_timed`;
       filterParts.push(`${layer}settb=AVTB,setpts=PTS+${fmtNum(start)}/TB[${timed}]`);
       if (blendMode) {
